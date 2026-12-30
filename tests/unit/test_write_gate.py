@@ -320,6 +320,7 @@ class TestLegacyGating:
 class TestCeiling:
     """A changed floor or group is capped by the committer's own authority (R8)."""
 
+    @pytest.mark.guarantee("ADR8-R8")
     def test_changed_floor_above_own_authority_denied(self, store: dc.Store) -> None:
         """Given an agent sharing its new contact with a curator write floor
         When the agent commits
@@ -424,6 +425,7 @@ class TestFloorStaysInReach:
     two commits, one that set the floor where it was allowed and one that changed the groups.
     """
 
+    @pytest.mark.guarantee("ADR8-R8")
     def test_unshare_that_strands_the_floor_is_denied(self, store: dc.Store) -> None:
         """Given a contact an ORG admin with VIEWER in TEAM shared into ORG with an admin floor
         When the admin unshares ORG and commits
@@ -467,6 +469,7 @@ class TestFloorStaysInReach:
             committed = store.commit()
         assert committed is not None
 
+    @pytest.mark.guarantee("ADR8-R8")
     @pytest.mark.parametrize("floor", ["read", "write"])
     def test_share_that_strands_a_personal_best_floor_is_denied(
         self, store: dc.Store, floor: str

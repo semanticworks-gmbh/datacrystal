@@ -248,6 +248,7 @@ reaching `authority_towards`, so the boost never touched the read path.*
 *To leave a group, lower the floor in the same commit.*
 *Root (R9) is unaffected.*
 *Not changed: a floor within the setter's authority may still exceed the owner's, which is the curation guarantee.*
+*Found by an exhaustive search over the gate functions, kept as the checks of `ADR8-R8` in [GUARANTEES.md](GUARANTEES.md).*
 
 ### R9 · Break-glass: EXECUTIVE in WORLD = the audited root
 
@@ -462,13 +463,15 @@ These are the reasons the code carried as comments before they were trimmed.
 
 ### Birth labels and the write fence (R6, R8, R10)
 
-- `_dc_owner` is the acting uid and is never inherited, so a legacy container cannot mint owner=0 children. Groups and both floors copy from the enqueuing protected container at write time and then stay stable (tranquility); a record with no protected container keeps the inert R6 defaults.
+- `_dc_owner` is the acting uid and is never inherited, so a legacy container cannot mint owner=0 children.
+  Groups and both floors copy from the enqueuing protected container at write time and then stay stable (tranquility); a record with no protected container keeps the inert R6 defaults.
 - Inheritance applies only to the untouched birth shape: non-default labels staged before `store()` (`dc.share`, `dc.protect`) win.
   A child left at the birth defaults is indistinguishable from untouched, so relabel after `store()` to force owner-only inside a shared container.
 - The gate's baseline for a new record is the birth or inherited labels, which are library policy and not the principal's grant, so only the principal's own changes on top are judged against the ceiling (a changed floor, or a group change that takes a floor out of reach).
   The baseline is keyed by OID, cleared with the buffer, and survives a denied commit so a fixed-up retry still has it.
 - F2: setting `_dc_owner` between `store()` and `commit()` would forge the birth owner and plant a record in a victim's space, so the birth owner is pinned as the persisted branch already pins ownership.
-- Ownership is immutable after birth except for root (R9). Otherwise any writer that clears the write floor could stage itself as owner, gain a permanent owner-read bypass, and mint its personal-best level into the R8 ceiling, which reads the staged owner.
+- Ownership is immutable after birth except for root (R9).
+  Otherwise any writer that clears the write floor could stage itself as owner, gain a permanent owner-read bypass, and mint its personal-best level into the R8 ceiling, which reads the staged owner.
 - F1: an Actor's `memberships` is authority, because `acting_as(uid)` turns a stored level into a live Principal.
   Every changed membership must therefore be at most the level the committer holds in that group, so minting `WORLD:EXECUTIVE` needs root.
   Lowering or removing never blocks.

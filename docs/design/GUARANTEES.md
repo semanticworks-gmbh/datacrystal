@@ -3,8 +3,8 @@
 What must always hold, where the code enforces it, and which check would notice if it stopped holding.
 The rule behind this file is `verified-guarantees` in [STANDARDS.md](../../STANDARDS.md); `tests/fitness/test_guarantees.py` keeps the checks named here and the `@pytest.mark.guarantee` markers in the tests identical.
 
-This is a pilot on three of the invariants in [AGENTS.md](../../AGENTS.md#load-bearing-invariants-violating-one--an-architectural-regression-not-a-style-issue), which stays their authority; the numbers are the same.
-The other invariants and the testable rulings of [ADR-008](ADR-008-permissions-contract.md) follow only if the pilot proves useful.
+This is a pilot on one ruling of [ADR-008](ADR-008-permissions-contract.md) and three of the invariants in [AGENTS.md](../../AGENTS.md#load-bearing-invariants-violating-one--an-architectural-regression-not-a-style-issue), which stays their authority; the numbers are the same.
+The other invariants and the other testable rulings of ADR-008 follow only if the pilot proves useful.
 
 ## Kinds of check
 
@@ -15,12 +15,11 @@ Each check names its kind, so a stronger kind can join or replace a weaker one w
 | test | the stated case behaves | yes |
 | property | generated inputs find no counterexample (Hypothesis) | in the suite, no pilot entry needs it |
 | fitness | the architecture or a deterministic shape still holds | yes |
-| exhaustive | no counterexample in a stated small scope, every case run on the real code | `[planned — no milestone]` |
+| exhaustive | no counterexample in a stated small scope, every case run on the real code | yes |
 | proof | no counterexample exists, within the stated model and bounds | `[planned — no milestone]` |
 
 A proof is worth its cost when a mistake is expensive and the logic is pure, small and stable.
 Try the exhaustive check first: it needs no solver and covers the Python code itself.
-The first candidates are the ADR-008 permission predicates in `_permissions.py`.
 A proof about a hand-written model says nothing about the Python code, so it never stands alone: the guarantee keeps a test or property on the real code.
 An assumption or bound that a proof needs goes under **Limit**.
 
@@ -92,3 +91,22 @@ A second process cannot open the store, and of two processes that hold it open a
 - **Limit:** only commits are refused; a stale writer can still read, and until it is opened again its reads can mix its own live entities and indexes with the new writer's records
 - **Limit:** the memory backend takes no lease, only the TID comparison protects it
 - **Limit:** a sidecar outside the store (delta log, FTS, Parquet mirror) is not covered; it relies on the watermark it keeps itself
+
+### ADR8-R8 · No floor above the setter's authority
+
+No principal except root can bring a record's read or write floor above their own authority towards it, in one commit or over several ([ADR-008](ADR-008-permissions-contract.md) R8).
+The checks also cover the two rules this rests on: a commit below the current write floor is refused, and the owner never changes.
+
+- **Critical:** yes
+- **Enforced in:** `_gate_label_changes`, after `_gate_persisted_record` or `Store._gate_new_record`, called from `Store._check_write_gate`
+- **Check (exhaustive):** `test_no_history_puts_a_floor_out_of_its_setters_reach`
+- **Check (exhaustive):** `test_no_commit_passes_below_the_write_floor`
+- **Check (exhaustive):** `test_no_commit_changes_the_owner`
+- **Check (test):** `test_unshare_that_strands_the_floor_is_denied`
+- **Check (test):** `test_share_that_strands_a_personal_best_floor_is_denied`
+- **Check (test):** `test_changed_floor_above_own_authority_denied`
+- **Removal check:** 2026-12-30, the refusal of a group change, the refusal of a changed floor, the write floor and the owner pin removed in turn; the checks failed all four times
+- **Limit:** the exhaustive scope is one record and one principal at a time, with fixed memberships: WORLD and two teams, floors VIEWER, STAFF and ADMIN, and per group no standing or one of these levels; the two teams are treated as interchangeable
+- **Limit:** the exhaustive checks call the gate functions with plain values; that a commit runs them is shown by the tests only
+- **Limit:** a floor that was already above the principal's authority and stays unchanged is allowed, such as one a child inherits from its container
+- **Limit:** a floor within the setter's reach can still lock out the owner: whoever may write a record can share it into a group where they rank higher and set the floor there
