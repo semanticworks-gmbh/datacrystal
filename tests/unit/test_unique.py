@@ -122,6 +122,7 @@ def test_duplicates_within_one_commit_are_rejected(store: dc.Store) -> None:
         store.commit()
 
 
+@pytest.mark.guarantee("INV-5")
 def test_failed_commit_burns_no_tid(store: dc.Store) -> None:
     """Given a committed mineral with qid Q1 and a rejected duplicate commit
     When the duplicate's qid is changed to Q2 and committed

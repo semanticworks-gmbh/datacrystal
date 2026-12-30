@@ -438,6 +438,7 @@ def test_foreign_thread_delete_raises_wrong_thread(
             attempt.result(timeout=10)
 
 
+@pytest.mark.guarantee("INV-3")
 def test_foreign_thread_delete_buffers_nothing(
     store: dc.Store, committed_quartz: Mineral
 ) -> None:

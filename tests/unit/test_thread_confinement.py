@@ -33,6 +33,7 @@ def test_foreign_thread_store_access_raises_wrong_thread(
         read_root.result(timeout=10)
 
 
+@pytest.mark.guarantee("INV-3")
 def test_foreign_thread_query_raises_wrong_thread(
     store: dc.Store, foreign_thread: ThreadPoolExecutor
 ) -> None:
@@ -47,6 +48,7 @@ def test_foreign_thread_query_raises_wrong_thread(
         query.result(timeout=10)
 
 
+@pytest.mark.guarantee("INV-3")
 def test_foreign_thread_write_raises_before_mutating(
     store: dc.Store, foreign_thread: ThreadPoolExecutor
 ) -> None:
@@ -64,6 +66,7 @@ def test_foreign_thread_write_raises_before_mutating(
     assert quartz.name == "quartz"
 
 
+@pytest.mark.guarantee("INV-3")
 def test_foreign_thread_write_buffers_nothing(
     store: dc.Store, foreign_thread: ThreadPoolExecutor
 ) -> None:
@@ -77,6 +80,91 @@ def test_foreign_thread_write_buffers_nothing(
     foreign_thread.submit(setattr, quartz, "name", "changed").exception()
     committed = store.commit()
     assert committed is None
+
+
+@pytest.mark.guarantee("INV-3")
+def test_foreign_thread_root_assignment_keeps_the_root(
+    store: dc.Store, foreign_thread: ThreadPoolExecutor
+) -> None:
+    """Given a store whose committed root is ["quartz"]
+    When another thread assigns a new root
+    Then the assignment raises WrongThreadError
+    And the root is still ["quartz"], with nothing to commit
+    """
+    store.root = ["quartz"]
+    store.commit()
+    assignment = foreign_thread.submit(setattr, store, "root", ["beryl"])
+    with pytest.raises(dc.WrongThreadError):
+        assignment.result(timeout=10)
+    assert store.root == ["quartz"]
+    assert store.commit() is None
+
+
+@pytest.mark.guarantee("INV-3")
+def test_foreign_thread_upsert_buffers_nothing(
+    store: dc.Store, foreign_thread: ThreadPoolExecutor
+) -> None:
+    """Given an empty store
+    When another thread upserts a mineral
+    Then the upsert raises WrongThreadError
+    And there is nothing to commit
+    """
+    upsert = foreign_thread.submit(store.upsert, Mineral(qid="Q1", name="quartz"))
+    with pytest.raises(dc.WrongThreadError):
+        upsert.result(timeout=10)
+    assert store.commit() is None
+
+
+@pytest.mark.guarantee("INV-3")
+def test_foreign_thread_mark_dirty_buffers_nothing(
+    store: dc.Store, foreign_thread: ThreadPoolExecutor
+) -> None:
+    """Given a committed quartz
+    When another thread marks it dirty
+    Then the call raises WrongThreadError
+    And there is nothing to commit
+    """
+    quartz = Mineral(qid="Q1", name="quartz")
+    store.store(quartz)
+    store.commit()
+    marking = foreign_thread.submit(store.mark_dirty, quartz)
+    with pytest.raises(dc.WrongThreadError):
+        marking.result(timeout=10)
+    assert store.commit() is None
+
+
+@pytest.mark.guarantee("INV-3")
+def test_foreign_thread_discard_keeps_the_buffer(
+    store: dc.Store, foreign_thread: ThreadPoolExecutor
+) -> None:
+    """Given a stored quartz that is not committed yet
+    When another thread discards the buffer
+    Then the discard raises WrongThreadError
+    And the owner's next commit writes the quartz
+    """
+    quartz = Mineral(qid="Q1", name="quartz")
+    store.store(quartz)
+    discard = foreign_thread.submit(store.discard)
+    with pytest.raises(dc.WrongThreadError):
+        discard.result(timeout=10)
+    assert store.commit() == 1
+    assert store.get(Mineral, qid="Q1") is quartz
+
+
+@pytest.mark.guarantee("INV-3")
+def test_foreign_thread_migrate_commits_nothing(
+    store: dc.Store, foreign_thread: ThreadPoolExecutor
+) -> None:
+    """Given a stored quartz that is not committed yet
+    When another thread migrates the store
+    Then the migration raises WrongThreadError
+    And the store has committed nothing
+    """
+    store.store(Mineral(qid="Q1", name="quartz"))
+    migration = foreign_thread.submit(store.migrate)
+    with pytest.raises(dc.WrongThreadError):
+        migration.result(timeout=10)
+    assert store.last_tid == 0
 
 
 def test_closed_store_raises_store_closed(store_factory: StoreFactory) -> None:
