@@ -19,4 +19,4 @@ The scan covers attribute access and imports, `__dc_*` engine attributes include
 | `FullTextIndex` internals | `FullTextIndex._conn`, `_insert_doc`: the conformance kit's derived state, fault injection inside apply, FTS5 merge state | `benchmarks/test_pr_gates.py`, `extras/test_fts.py` |
 | The forged-owner write test | `_dc_owner` assigned on an instance, proving the write gate refuses the undocumented path | `unit/test_write_gate.py` |
 | The injected `_dc_groups` list | `_dc_groups` and its `_dc_owner` back-reference on a protected facet | `unit/test_protected_facet.py` |
-| The write gate as a function | `Store._gate_new_record` and `datacrystal._store` (`_gate_persisted_record`, `_gate_label_changes`) with `type_info`: about a million label pairs, which no commit-based test could cover in the time | `property/_label_gate_search.py` |
+| The write gate as a function | `datacrystal._store` (`_gate_persisted_record`, `_gate_new_record`, `_gate_label_changes`) with `type_info`: about a million label pairs, which no commit-based test could cover in the time | `property/_label_gate_search.py` |

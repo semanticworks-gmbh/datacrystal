@@ -598,6 +598,7 @@ A discovered child left at the birth defaults inherits its container's labels; t
   A group change is judged the same way: a `share` or `unshare` that would leave an unchanged floor above your authority, which reached it before, is refused, so lower the floor in the same commit or keep the group.
   This also means that you cannot unshare somebody else's record from the last group you hold standing in.
   A floor that was already above your authority, such as one a child inherited, does not block your commit.
+  Only the container's *committed* labels count as inherited: labels you staged on the container are your own change on the new child too, and stay so if you take them back from the container.
   Denial raises `WriteDeniedError` **before the TID** — the sequence stays gapless and the buffer stays intact: `discard()` or fix and re-commit.
   Denial is deterministic — `committing()` never retries it.
 - **Break-glass**: a principal holding `EXECUTIVE` in the `WORLD` group is store **root** — every check passes, including on owner-only records (orphan rescue, offboarding).

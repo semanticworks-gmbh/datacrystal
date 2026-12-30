@@ -242,13 +242,19 @@ reaching `authority_towards`, so the boost never touched the read path.*
 *A principal with VIEWER in the record's group and ADMIN in another shared it into the other group with `write=ADMIN`, then unshared that group: the unchanged floor was not looked at again, stayed above their authority, and locked out the owner.*
 *The mirror case: the owner of an unshared record set a floor at their personal best, then shared the record into a group where they hold less.*
 ***Ruled (owner, 2026-12-30): a group change that leaves a floor above your own authority is refused.***
-*For each floor above the ceiling the gate raises `WriteDeniedError` when the floor changed, or when the principal's authority towards the baseline label (the committed label, or the birth label of a new record) still reached it.*
+*For each floor above the ceiling the gate raises `WriteDeniedError` when the floor changed, or when the principal's authority towards the baseline label (the committed label, or for a new record the committed label of the container it inherits from) still reached it.*
 *A floor that was already out of reach and is unchanged stays allowed, so inherited labels and unrelated edits pass as before.*
 *Derived consequence: a non-owner cannot unshare a record from the last group that gives them standing, because every floor is above `NO_STANDING`; the owner, somebody who keeps standing, or root does it.*
 *To leave a group, lower the floor in the same commit.*
 *Root (R9) is unaffected.*
+*The same review found that a child took its birth labels from the container as staged and that the gate accepted them as library policy.*
+*A principal could stage any floor or group on a container, `store()` a child, take the staged change back, and commit a child with a floor above their authority or in a group where they hold no standing.*
+***Derived: only committed container labels are policy.***
+*A child still copies the staged labels, but the gate judges them against the container's committed labels, or against the R6 defaults when no container up the chain is committed.*
+*A share that is allowed on the container is allowed on the child in the same commit.*
+*The baseline now also survives a failed backend write; before, a retry lost it, so the F2 owner pin did not hold there and an inherited group could be refused.*
 *Not changed: a floor within the setter's authority may still exceed the owner's, which is the curation guarantee.*
-*Found by an exhaustive search over the gate functions, kept as the checks of `ADR8-R8` in [GUARANTEES.md](GUARANTEES.md).*
+*The two-commit cases were found by an exhaustive search over the gate functions, kept as the checks of `ADR8-R8` in [GUARANTEES.md](GUARANTEES.md).*
 
 ### R9 · Break-glass: EXECUTIVE in WORLD = the audited root
 
@@ -467,8 +473,10 @@ These are the reasons the code carried as comments before they were trimmed.
   Groups and both floors copy from the enqueuing protected container at write time and then stay stable (tranquility); a record with no protected container keeps the inert R6 defaults.
 - Inheritance applies only to the untouched birth shape: non-default labels staged before `store()` (`dc.share`, `dc.protect`) win.
   A child left at the birth defaults is indistinguishable from untouched, so relabel after `store()` to force owner-only inside a shared container.
-- The gate's baseline for a new record is the birth or inherited labels, which are library policy and not the principal's grant, so only the principal's own changes on top are judged against the ceiling (a changed floor, or a group change that takes a floor out of reach).
-  The baseline is keyed by OID, cleared with the buffer, and survives a denied commit so a fixed-up retry still has it.
+- The gate's baseline for a new record is the R6 defaults or the committed labels of the container it inherits from, which are library policy and not the principal's grant, so only the principal's own changes on top are judged against the ceiling (a changed floor, or a group change that takes a floor out of reach).
+  Labels staged on the container are the principal's own change, so they are judged on the child as well, even when the container's change is taken back before the commit.
+  The store remembers the container by OID and reads its labels at the gate, so no write that is still in flight can stand in for a committed one.
+  The baseline is cleared with the buffer and survives a denied or failed commit, so a retry still has it.
 - F2: setting `_dc_owner` between `store()` and `commit()` would forge the birth owner and plant a record in a victim's space, so the birth owner is pinned as the persisted branch already pins ownership.
 - Ownership is immutable after birth except for root (R9).
   Otherwise any writer that clears the write floor could stage itself as owner, gain a permanent owner-read bypass, and mint its personal-best level into the R8 ceiling, which reads the staged owner.

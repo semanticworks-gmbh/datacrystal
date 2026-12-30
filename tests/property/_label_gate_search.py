@@ -17,12 +17,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from itertools import combinations, product
-from types import SimpleNamespace
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 import datacrystal as dc
 from datacrystal._entity import type_info
-from datacrystal._store import Store, _gate_label_changes, _gate_persisted_record
+from datacrystal._store import _gate_label_changes, _gate_new_record, _gate_persisted_record
 
 TEAM_A, TEAM_B = 1, 2
 ACTOR_UID, OTHER_UID = 1, 2
@@ -77,10 +76,10 @@ def commit_gate(principal: dc.Principal, prior: Label, staged: Label) -> None:
 
 
 def birth_gate(principal: dc.Principal, birth: Label, staged: Label) -> None:
-    """Run the real gate for a new record that got ``birth`` from its container."""
+    """Run the real gate for a new record whose container has the labels ``birth`` committed."""
     record = _staged_record(staged)
-    store = cast("Store", SimpleNamespace(_birth_labels={OID: _columns(birth)}))
-    base = Store._gate_new_record(store, principal, OID, record, SPECIMEN)
+    base = _columns(birth)
+    _gate_new_record(principal, OID, record, SPECIMEN, base)
     _gate_label_changes(principal, OID, record, SPECIMEN, base)
 
 

@@ -101,6 +101,17 @@ def _child_of_a_curator_only_parent(store: dc.Store) -> Contact:
     return child
 
 
+def _team_and_org_parent(store: dc.Store) -> Contact:
+    """Commit a contact shared with TEAM and ORG, readable by all of both, writable from agent."""
+    with store.acting_as(dc.Principal(uid=3, memberships={TEAM: dc.CURATOR, ORG: dc.CURATOR})):
+        parent = Contact(name="parent")
+        store.store(parent)
+        dc.share(parent, TEAM, read=dc.VIEWER, write=dc.AGENT)
+        dc.share(parent, ORG, read=dc.VIEWER, write=dc.AGENT)
+        store.commit()
+    return parent
+
+
 def _register_bot_agent(store: dc.Store, memberships: dict[int, int]) -> None:
     """Have root register actor 900, the bot, with the given memberships."""
     with store.acting_as(ROOT):
@@ -172,6 +183,18 @@ class _Counting:
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._inner, name)
+
+
+class _FailOnce(_Counting):
+    """A backend whose next apply fails once ``fail_next`` is set."""
+
+    fail_next = False
+
+    def apply(self, batch: CommitBatch) -> object:
+        if self.fail_next:
+            self.fail_next = False
+            raise OSError("injected P2 fault")
+        return super().apply(batch)
 
 
 async def _commit_through_async_store(store: dc.Store) -> None:
@@ -776,6 +799,106 @@ class TestInheritanceBaseline:
                 store.commit()
             store.discard()
 
+    @pytest.mark.guarantee("ADR8-R8")
+    def test_child_of_a_staged_share_on_a_new_container_is_denied(self, store: dc.Store) -> None:
+        """Given an agent's new parent, shared into ORG, where the agent has no standing
+        When the agent stores it with a new kid, makes the parent owner-only again and commits
+        Then the commit raises WriteDeniedError, the kid still carrying the share
+        """
+        with store.acting_as(AGENT_900):
+            parent = Contact(name="parent", link=dc.Lazy.of(Contact(name="kid")))
+            dc.share(parent, ORG, read=dc.VIEWER, write=dc.ADMIN)
+            store.store(parent)
+            parent.dc_permissions = dc.Permissions(  # pyrefly: ignore[missing-attribute]
+                owner=AGENT_900.uid, groups=(), read_floor=dc.VIEWER, write_floor=dc.VIEWER
+            )
+            with pytest.raises(dc.WriteDeniedError, match="no standing"):
+                store.commit()
+            store.discard()
+
+    @pytest.mark.guarantee("ADR8-R8")
+    def test_child_of_a_staged_floor_on_a_committed_container_is_denied(
+        self, store: dc.Store
+    ) -> None:
+        """Given an agent's committed TEAM parent on which the agent staged an admin floor
+        When the agent stores a new kid under it, takes the floor back and commits
+        Then the commit raises WriteDeniedError naming the ceiling, the kid still carrying the floor
+        """
+        with store.acting_as(AGENT_900):
+            parent = Contact(name="parent")
+            store.store(parent)
+            dc.share(parent, TEAM, read=dc.VIEWER, write=dc.AGENT)
+            store.commit()
+            dc.protect(parent, write=dc.ADMIN)
+            parent.link = dc.Lazy.of(Contact(name="kid"))
+            store.store(parent)
+            dc.protect(parent, write=dc.AGENT)
+            with pytest.raises(dc.WriteDeniedError, match="floor to 500"):
+                store.commit()
+            store.discard()
+
+    @pytest.mark.guarantee("ADR8-R8")
+    def test_grandchild_of_a_staged_floor_is_denied(self, store: dc.Store) -> None:
+        """Given a new kid with its own new kid, stored under a parent with a staged admin floor
+        When the agent takes the floor back from the parent and the kid and commits
+        Then the commit raises WriteDeniedError, the grandchild still carrying the floor
+        """
+        with store.acting_as(AGENT_900):
+            kid = Contact(name="kid", link=dc.Lazy.of(Contact(name="grandchild")))
+            parent = Contact(name="parent", link=dc.Lazy.of(kid))
+            dc.share(parent, TEAM, read=dc.VIEWER, write=dc.ADMIN)
+            store.store(parent)
+            dc.protect(parent, write=dc.AGENT)
+            dc.protect(kid, write=dc.AGENT)
+            with pytest.raises(dc.WriteDeniedError, match="floor to 500"):
+                store.commit()
+            store.discard()
+
+    def test_new_container_shared_within_reach_passes_its_labels_on(
+        self, store: dc.Store
+    ) -> None:
+        """Given an agent's new parent shared with TEAM at the agent's own level
+        When the agent stores it with a new kid and commits both at once
+        Then the kid has the parent's groups and write floor
+        """
+        with store.acting_as(AGENT_900):
+            kid = Contact(name="kid")
+            parent = Contact(name="parent", link=dc.Lazy.of(kid))
+            dc.share(parent, TEAM, read=dc.VIEWER, write=dc.AGENT)
+            store.store(parent)
+            store.commit()
+        assert kid.dc_permissions.groups == (TEAM,)  # pyrefly: ignore[missing-attribute]
+        assert kid.dc_permissions.write_floor == dc.AGENT  # pyrefly: ignore[missing-attribute]
+
+    def test_grandchild_inherits_a_group_its_author_lacks(self, store: dc.Store) -> None:
+        """Given a committed parent shared with TEAM and ORG, and an agent holding TEAM only
+        When the agent links a new kid that has its own new kid and commits
+        Then the grandchild has both groups
+        """
+        parent = _team_and_org_parent(store)
+        with store.acting_as(AGENT_900):
+            grandchild = Contact(name="grandchild")
+            parent.link = dc.Lazy.of(Contact(name="kid", link=dc.Lazy.of(grandchild)))
+            store.commit()
+        assert grandchild.dc_permissions.groups == (TEAM, ORG)  # pyrefly: ignore[missing-attribute]
+
+    def test_inherited_labels_pass_again_after_a_failed_write(self) -> None:
+        """Given a kid that inherited ORG, where its author has no standing, and a failed P2
+        When the author commits again
+        Then the commit succeeds, the inherited labels still counting as inherited
+        """
+        backend = _FailOnce(MemoryBackend())
+        store = dc.Store._from_backend(backend)  # pyrefly: ignore[bad-argument-type]
+        parent = _team_and_org_parent(store)
+        with store.acting_as(AGENT_900):
+            parent.link = dc.Lazy.of(Contact(name="kid"))
+            backend.fail_next = True
+            with pytest.raises(OSError, match="injected P2 fault"):
+                store.commit()
+            committed = store.commit()
+        assert committed is not None
+        store.close()
+
     def test_gapless_after_inheritance_baseline_denial(self, store: dc.Store) -> None:
         """Given a committed note and an agent whose admin-floor contact was denied and discarded
         When the owner commits another note
@@ -1033,6 +1156,7 @@ class TestBirthOwnerPin:
     ownership; this closes the birth asymmetry.
     """
 
+    @pytest.mark.guarantee("ADR8-R8")
     def test_cannot_forge_a_victim_owner_at_birth(self, store: dc.Store) -> None:
         """Given an agent storing a new contact whose owner column it set to uid 2
         When the agent commits
@@ -1062,6 +1186,26 @@ class TestBirthOwnerPin:
             with pytest.raises(dc.WriteDeniedError):
                 store.commit()
             store.discard()
+
+    def test_cannot_forge_a_victim_owner_after_a_failed_write(self) -> None:
+        """Given an agent's new contact whose first commit failed in P2
+        When the agent sets its owner to uid 2 and commits again
+        Then the commit raises WriteDeniedError saying the owner is the acting principal
+        """
+        backend = _FailOnce(MemoryBackend())
+        store = dc.Store._from_backend(backend)  # pyrefly: ignore[bad-argument-type]
+        with store.acting_as(AGENT_900):
+            contact = Contact(name="planted")
+            store.store(contact)
+            backend.fail_next = True
+            with pytest.raises(OSError, match="injected P2 fault"):
+                store.commit()
+            contact.dc_permissions = dc.Permissions(  # pyrefly: ignore[missing-attribute]
+                owner=2, groups=(), read_floor=dc.VIEWER, write_floor=dc.VIEWER
+            )
+            with pytest.raises(dc.WriteDeniedError, match="owner is the acting"):
+                store.commit()
+        store.close()
 
     def test_honest_birth_still_stamps_the_actor(self, store: dc.Store) -> None:
         """Given an agent storing a new contact

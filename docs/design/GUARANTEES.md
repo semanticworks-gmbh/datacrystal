@@ -95,18 +95,22 @@ A second process cannot open the store, and of two processes that hold it open a
 ### ADR8-R8 · No floor above the setter's authority
 
 No principal except root can bring a record's read or write floor above their own authority towards it, in one commit or over several ([ADR-008](ADR-008-permissions-contract.md) R8).
-The checks also cover the two rules this rests on: a commit below the current write floor is refused, and the owner never changes.
+The checks also cover the two rules this rests on: a commit below the current write floor is refused, and the owner never changes, from birth on.
 
 - **Critical:** yes
-- **Enforced in:** `_gate_label_changes`, after `_gate_persisted_record` or `Store._gate_new_record`, called from `Store._check_write_gate`
+- **Enforced in:** `_gate_label_changes`, after `_gate_persisted_record` or `_gate_new_record`, called from `Store._check_write_gate`; `Store._birth_baseline` says what a new record is judged against
 - **Check (exhaustive):** `test_no_history_puts_a_floor_out_of_its_setters_reach`
 - **Check (exhaustive):** `test_no_commit_passes_below_the_write_floor`
 - **Check (exhaustive):** `test_no_commit_changes_the_owner`
 - **Check (test):** `test_unshare_that_strands_the_floor_is_denied`
 - **Check (test):** `test_share_that_strands_a_personal_best_floor_is_denied`
 - **Check (test):** `test_changed_floor_above_own_authority_denied`
-- **Removal check:** 2026-12-30, the refusal of a group change, the refusal of a changed floor, the write floor and the owner pin removed in turn; the checks failed all four times
+- **Check (test):** `test_child_of_a_staged_share_on_a_new_container_is_denied`
+- **Check (test):** `test_child_of_a_staged_floor_on_a_committed_container_is_denied`
+- **Check (test):** `test_grandchild_of_a_staged_floor_is_denied`
+- **Check (test):** `test_cannot_forge_a_victim_owner_at_birth`
+- **Removal check:** 2026-12-30, the refusal of a group change, the refusal of a changed floor, the write floor, the owner pin of a persisted record and the one of a new record removed in turn, then a new record judged against its staged labels; the checks failed all six times
 - **Limit:** the exhaustive scope is one record and one principal at a time, with fixed memberships: WORLD and two teams, floors VIEWER, STAFF and ADMIN, and per group no standing or one of these levels; the two teams are treated as interchangeable
-- **Limit:** the exhaustive checks call the gate functions with plain values; that a commit runs them is shown by the tests only
-- **Limit:** a floor that was already above the principal's authority and stays unchanged is allowed, such as one a child inherits from its container
+- **Limit:** the exhaustive checks call the gate functions with plain values; that a commit runs them, and with the right baseline for a new record, is shown by the tests only
+- **Limit:** a floor that was already above the principal's authority and stays unchanged is allowed, such as one a child inherits from its container's committed labels
 - **Limit:** a floor within the setter's reach can still lock out the owner: whoever may write a record can share it into a group where they rank higher and set the floor there

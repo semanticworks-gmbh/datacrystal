@@ -23,7 +23,7 @@ from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, BinaryIO, NoReturn, Self, cast
+from typing import TYPE_CHECKING, Any, BinaryIO, NamedTuple, NoReturn, Self, cast
 
 from pyroaring import BitMap64
 
@@ -150,6 +150,14 @@ _SQLITE_SERIALIZED = 3
 # The four ``_dc_`` columns of a protected record: (owner, groups, read floor, write floor).
 type _Labels = tuple[int, list[int], int, int]
 
+
+class _Birth(NamedTuple):
+    """Where a new protected record's labels came from, before anybody changed them."""
+
+    owner: int
+    container_oid: int | None  # the persisted container it inherits from, None for R6 defaults
+
+
 type _IndexEntries = list[tuple[int, TypeInfo, dict[str, Any]]]
 type _RefEntries = list[tuple[int, set[int]]]  # (referrer oid, {target oids}) — #20
 
@@ -195,6 +203,7 @@ class _Capture:
 
     __slots__ = (
         "batch",
+        "births",
         "blob_swaps",
         "deletes",
         "delta",
@@ -210,7 +219,8 @@ class _Capture:
                  flipped: list[tuple[int, Any, int]],
                  delta: dict[str, Any] | None,
                  deletes: list[tuple[int, TypeInfo, Any | None]],
-                 blob_swaps: list[tuple[Any, str, int, int, bytes]]) -> None:
+                 blob_swaps: list[tuple[Any, str, int, int, bytes]],
+                 births: dict[int, _Birth]) -> None:
         self.tid = tid
         self.batch = batch
         self.index_entries = index_entries
@@ -221,6 +231,7 @@ class _Capture:
         # (obj, field, blob_oid, size, hash): swap each committed streamed-write
         # source to a readable BlobHandle in P3, AFTER durability (ADR-007 §4).
         self.blob_swaps = blob_swaps
+        self.births = births  # the write gate's baselines, needed again if P2 fails
 
 
 class _CommitAttempt:
@@ -295,12 +306,10 @@ class Store:
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
         self._dirty: dict[int, Any] = {}
-        # Birth/inherited labels of fresh protected records (ADR-008 W2): the gate's baseline for a
-        # NEW record. Inheritance and birth defaults are library policy, not the principal's grant,
-        # so only explicit verb changes on top are ceiling-checked. Keyed by oid: set in
-        # _stamp_perm_labels, read by _check_write_gate, cleared with the buffer (kept across a
-        # denied commit so a fixed-up retry still has it).
-        self._birth_labels: dict[int, _Labels] = {}
+        # What the write gate judges a NEW protected record against (ADR-008 R8), by oid: set in
+        # _stamp_perm_labels, resolved to labels by _birth_baseline, cleared with the buffer (kept
+        # across a denied or failed commit so a retry still has it).
+        self._births: dict[int, _Birth] = {}
         # The labels a protected record held before registration stamped it, so discard() can
         # return the entity to the untracked state. Dropped once the record is durable.
         self._prestamp_labels: dict[int, _Labels] = {}
@@ -462,7 +471,7 @@ class Store:
         self._root_holder = None
         self._new.clear()
         self._dirty.clear()
-        self._birth_labels.clear()
+        self._births.clear()
         self._prestamp_labels.clear()
         self._cancelled_new.clear()
         self._deleted.clear()
@@ -1087,10 +1096,10 @@ class Store:
         self._new.clear()
         self._dirty.clear()
         self._deleted.clear()
-        self._birth_labels.clear()  # baselines consumed; a retry re-stamps
+        births, self._births = self._births, {}  # a failed P2 puts them back
         self._cancelled_new.clear()  # the cancelled inserts are final once a commit captured
         return _Capture(tid, batch, index_entries, ref_entries, flipped, delta,
-                        deletes, encoded.blob_swaps)
+                        deletes, encoded.blob_swaps, births)
 
     def _assert_lease_held(self) -> None:
         if self._superseded or (self._lock is not None and self._lock.lost):
@@ -1348,12 +1357,16 @@ class Store:
             return {}
         persisted_oids = [oid for oid, _, _ in prot_pending if oid not in self._new]
         persisted_oids += [oid for oid, _ in prot_deletes]
+        containers = {birth.container_oid for birth in self._births.values()
+                      if birth.container_oid is not None}
+        persisted_oids += containers.difference(persisted_oids, self._new)
         records = self._backend.load_many(persisted_oids) if persisted_oids else {}
         labels = {oid: self._prior_labels(rec) for oid, rec in records.items()}
         for oid, obj, ti in prot_pending:
             prior = labels.get(oid)
             if prior is None:
-                base = self._gate_new_record(p, oid, obj, ti)
+                base = self._birth_baseline(p, oid, labels)
+                _gate_new_record(p, oid, obj, ti, base)
             else:
                 base = _gate_persisted_record(p, oid, obj, ti, prior)
             _gate_label_changes(p, oid, obj, ti, base)
@@ -1365,27 +1378,19 @@ class Store:
             _gate_delete(p, oid, ti, labels[oid])
         return records
 
-    def _gate_new_record(self, p: Principal, oid: int, obj: LabelColumns, ti: TypeInfo) -> _Labels:
-        """Gate a NEW protected record and return its baseline: the birth/inherited labels.
+    def _birth_baseline(self, p: Principal, oid: int, labels: dict[int, _Labels]) -> _Labels:
+        """Return the labels a new record got from committed policy, never from a staged change.
 
-        There is no floor to clear. The anonymous case is normally refused at the stamp site
-        (W2-2); this closes the remaining paths. The baseline is not empty: inheritance is library
-        policy, so the principal answers only for what it staged on top.
+        Inherited labels count as policy only as far as the container has them committed; what
+        was staged on the container is the principal's own grant, to be judged on the child too.
+        See docs/design/ADR-008-permissions-contract.md, "Birth labels and the write fence".
         """
-        if p.uid == 0:
-            _deny_write(p, f"cannot create a protected {ti.cls.__name__} as the "
-                           "anonymous principal (a record nobody owns must not "
-                           "exist, R6/R7a)")
-        base = self._birth_labels.get(oid, (obj._dc_owner, [], VIEWER, VIEWER))
-        if obj._dc_owner != base[0]:
-            # F2 (ADR-008 R6): the birth owner is the acting uid stamped in
-            # _stamp_perm_labels. Setting `_dc_owner` between store() and commit() would
-            # forge it, planting a record in a victim's owner-only space or an owner=0
-            # orphan; this pins ownership at birth like the persisted branch does.
-            _deny_write(p, f"cannot stamp {ti.cls.__name__} oid={oid} with owner "
-                           f"{obj._dc_owner}: a new record's owner is the acting "
-                           f"principal ({base[0]}), never assigned by hand (R6)")
-        return base
+        birth = self._births.get(oid, _Birth(p.uid, None))
+        inert: _Labels = (birth.owner, [], VIEWER, VIEWER)
+        if birth.container_oid is None:
+            return inert
+        _, groups, read_floor, write_floor = labels.get(birth.container_oid, inert)
+        return birth.owner, groups, read_floor, write_floor
 
     def _start_p2(self, batch: CommitBatch) -> Future[None]:
         """P2: backend I/O on bytes only, off the owner thread (already done when inline)."""
@@ -1428,6 +1433,7 @@ class Store:
             else:
                 set_state(obj, STATE_DIRTY)
                 self._dirty[oid] = obj
+        self._births.update(capture.births)
         for oid, ti, obj in capture.deletes:  # the deletions stay buffered too
             self._deleted[oid] = (ti, obj)
 
@@ -2431,9 +2437,10 @@ class Store:
         self._prestamp_labels[oid] = (obj._dc_owner, list(obj._dc_groups),
                                       obj._dc_read_floor, obj._dc_write_floor)
         object.__setattr__(obj, "_dc_owner", uid)
-        # The gate baseline is what inheritance/birth GIVES — independent of any
-        # labels the user staged with verbs before store() (those ARE the
-        # principal's grant and must be ceiling-checked against this baseline).
+        # Remember where the labels come from, not their values: the values may be
+        # staged, and a staged label is the principal's grant, on this record or
+        # on its container (the gate resolves the source, _birth_baseline).
+        inherits_from: int | None = None
         if (container is not None
                 and not obj._dc_groups
                 and obj._dc_read_floor == obj._dc_write_floor == 0):  # VIEWER
@@ -2441,15 +2448,15 @@ class Store:
             # (dc.share/protect) win, as inheritance is a default. A child left at the birth
             # defaults looks untouched; relabel after store() to force owner-only in a shared
             # container.
-            base_groups = list(container._dc_groups)
-            base_read = container._dc_read_floor
-            base_write = container._dc_write_floor
-            object.__setattr__(obj, "_dc_groups", wrap_value(list(base_groups), obj))
-            object.__setattr__(obj, "_dc_read_floor", base_read)
-            object.__setattr__(obj, "_dc_write_floor", base_write)
-        else:
-            base_groups, base_read, base_write = [], VIEWER, VIEWER
-        self._birth_labels[oid] = (uid, base_groups, base_read, base_write)
+            object.__setattr__(obj, "_dc_groups", wrap_value(list(container._dc_groups), obj))
+            object.__setattr__(obj, "_dc_read_floor", container._dc_read_floor)
+            object.__setattr__(obj, "_dc_write_floor", container._dc_write_floor)
+            container_oid = oid_of(container)
+            assert container_oid is not None  # the walk stamps a container before its children
+            container_birth = self._births.get(container_oid)
+            inherits_from = (container_oid if container_birth is None
+                             else container_birth.container_oid)
+        self._births[oid] = _Birth(uid, inherits_from)
 
     def _restore_prestamp_labels(self, oid: int, obj: object) -> None:
         """Put a discarded protected entity's labels back to what they were before registration."""
@@ -3350,6 +3357,27 @@ def _gate_persisted_record(p: Principal, oid: int, obj: LabelColumns, ti: TypeIn
                        f"from {prior[0]} to {obj._dc_owner}: ownership is "
                        "immutable after birth — only root may reassign it (R9)")
     return prior
+
+
+def _gate_new_record(p: Principal, oid: int, obj: LabelColumns, ti: TypeInfo,
+                     base: _Labels) -> None:
+    """Gate the creation of a protected record: somebody owns it, and that is the acting principal.
+
+    There is no floor to clear. The anonymous case is normally refused at the stamp site (W2-2);
+    this closes the remaining paths.
+    """
+    if p.uid == 0:
+        _deny_write(p, f"cannot create a protected {ti.cls.__name__} as the "
+                       "anonymous principal (a record nobody owns must not "
+                       "exist, R6/R7a)")
+    if obj._dc_owner != base[0]:
+        # F2 (ADR-008 R6): the birth owner is the acting uid stamped in
+        # _stamp_perm_labels. Setting `_dc_owner` between store() and commit() would
+        # forge it, planting a record in a victim's owner-only space or an owner=0
+        # orphan; this pins ownership at birth like the persisted branch does.
+        _deny_write(p, f"cannot stamp {ti.cls.__name__} oid={oid} with owner "
+                       f"{obj._dc_owner}: a new record's owner is the acting "
+                       f"principal ({base[0]}), never assigned by hand (R6)")
 
 
 def _gate_label_changes(p: Principal, oid: int, obj: LabelColumns, ti: TypeInfo,
