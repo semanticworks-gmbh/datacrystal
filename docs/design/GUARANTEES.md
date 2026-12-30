@@ -50,13 +50,17 @@ A foreign thread that touches the store or a live entity gets `WrongThreadError`
 TIDs come from a sequence, never from the clock, and a rejected or failed commit leaves no gap.
 
 - **Critical:** yes
-- **Enforced in:** `Store._p1_capture` (validates and encodes before it allocates) and `Store._p2_rollback` (gives the TID back)
+- **Enforced in:** `Store._p1_capture` (validates and encodes before it allocates), `Store._p2_rollback` (gives the TID back) and `_outcome_of` (an interrupted commit waits for its write before it settles)
 - **Check (test):** `test_rejected_commit_consumes_no_tid_and_keeps_the_buffers`
 - **Check (test):** `test_failed_commit_burns_no_tid`
 - **Check (test):** `test_retry_after_failed_p2_reuses_the_first_tid`
+- **Check (test):** `test_commit_after_an_interrupted_durable_commit_takes_the_next_tid`
+- **Check (test):** `test_commit_after_an_interrupted_failed_commit_reuses_the_tid`
 - **Check (fitness):** `test_same_process_replay_is_byte_identical`
 - **Check (fitness):** `test_delta_stream_is_identical_across_hash_seeds`
 - **Removal check:** 2026-12-30, a TID burned on every rejected commit, then the rollback of the TID removed; the checks failed both times
+- **Removal check:** 2026-12-30, `_outcome_of` replaced by a wait that a second Ctrl-C ends; both `test_commit_after_an_interrupted_*` checks failed for two interrupts
+- **Limit:** only an interrupt during the write (P2) is covered; one that lands in the owner's own steps right before or after it can still lose the buffered changes or leave the store a TID ahead
 
 ### INV-10 · One writer per store
 

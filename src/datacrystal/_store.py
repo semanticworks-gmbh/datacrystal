@@ -17,8 +17,8 @@ import time
 import warnings
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -263,6 +263,18 @@ class _CommitAttempt:
             return True  # swallow — committing() retries or re-raises after exhaustion
         self.committed = True
         return False
+
+
+def _outcome_of(applied: Future[None]) -> BaseException | None:
+    """Wait for a running P2 through any number of interrupts; only its outcome settles.
+
+    Leaving on a second Ctrl-C would skip both finalize and rollback: the captured changes would
+    be lost and the TID sequence would have a gap (invariant 5).
+    """
+    while not applied.done():
+        with suppress(BaseException):  # commit() re-raises the first interrupt
+            wait({applied})
+    return applied.exception()
 
 
 class Store:
@@ -989,7 +1001,7 @@ class Store:
         try:
             applied.result()
         except BaseException:
-            self._settle_p2(capture, applied.exception())
+            self._settle_p2(capture, _outcome_of(applied))
             raise
         return self._p3_finalize(capture)
 
