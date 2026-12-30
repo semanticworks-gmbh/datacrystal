@@ -28,6 +28,7 @@ if [ -n "$test_modules" ]; then
 fi
 echo "pre-commit: pyrefly"
 # --frozen: a hook never rewrites the working tree's uv.lock.
-uv run -q --frozen --project "$root" pyrefly check || failed=1
+# --all-extras: a fresh clone or worktree has no .venv, and one made without the extras fails on every import of theirs.
+uv run -q --frozen --all-extras --project "$root" pyrefly check || failed=1
 
 [ -z "$failed" ] || { echo "pre-commit: fix the findings above and stage the fix; never --no-verify (standard git-hooks)" >&2; exit 1; }
