@@ -24,17 +24,23 @@ from pathlib import Path
 
 HOOKS = Path(__file__).resolve().parent.parent / ".githooks"
 SUITE = "uv run -q pytest"
-# Logs the command and the `src/cabinet.py` it would check; fails when $RED is part of the command.
+# Parts of the commands that a commit and a push of a changed test module run, one per gate.
+COMMIT_GATES = ("check_wrap.py", "ruff check", "check_suppressions.py", "testrules.py", "pyrefly check")
+PUSH_GATES = (*COMMIT_GATES, "uv sync", "scripts/test_drawer.py")
+# Logs the command, the `src/cabinet.py` it would check and any variable that must not reach it;
+# fails when $RED is part of the command.
 STAND_IN = """#!/bin/sh
-[ -z "${GIT_DIR:-}" ] || leak=" GIT_DIR=$GIT_DIR"
-echo "$(basename "$0") $* [$(cat src/cabinet.py)]$leak" >> "$LOG"
-case "$*" in *"${RED:-nothing is red}"*) exit 1 ;; esac
+command="$(basename "$0") $*"
+leak=$(env | grep -E '^(GIT_DIR|UV_PROJECT_ENVIRONMENT|VIRTUAL_ENV)=' | tr '\\n' ' ')
+echo "$command [$(cat src/cabinet.py)] $leak" >> "$LOG"
+case "$command" in *"${RED:-nothing is red}"*) exit 1 ;; esac
 """
 FILES = {
     "src/cabinet.py": "quartz",
     "README.md": "The cabinet.",
     "tests/unit/test_cabinet.py": "",
     ".github/workflows/ci.yml": "name: ci",
+    "scripts/test_drawer.py": "",
 }
 
 
@@ -187,6 +193,33 @@ def test_a_follow_up_push_is_judged_by_what_it_adds_to_the_remote_branch() -> No
     assert SUITE not in repo.commands()
 
 
+def test_a_filter_that_cannot_run_does_not_skip_the_suite() -> None:
+    """Given a source change and a filter that fails without output
+    When the change is pushed
+    Then the suite ran
+    """
+    repo = Repository()
+    repo.commit(**{"src/cabinet.py": "garnet"})
+    repo.write(**{".githooks/relevant": "#!/bin/sh\nexit 1\n"})
+    assert repo.push("origin", "main").returncode == 0
+    assert SUITE in repo.commands()
+
+
+def test_a_file_moved_from_the_evals_into_the_source_runs_the_suite() -> None:
+    """Given an eval on the remote's main that a commit moves into src/
+    When the commit is pushed to a new branch and to main
+    Then the suite ran both times
+    """
+    repo = Repository()
+    repo.commit(**{"evals/drawer.py": "a drawer of garnets"})
+    repo.git("push", "-q", "origin", "main")
+    repo.git("mv", "evals/drawer.py", "src/drawer.py")
+    repo.commit()
+    assert repo.push("origin", "main:garnet").returncode == 0
+    assert repo.push("origin", "main").returncode == 0
+    assert repo.commands().count(SUITE) == 2
+
+
 def test_deleting_a_branch_checks_nothing() -> None:
     """Given a branch on the remote
     When it is deleted by a push
@@ -277,6 +310,49 @@ def test_a_red_static_gate_stops_the_push_before_the_suite() -> None:
     assert SUITE not in repo.commands()
 
 
+def test_a_push_runs_every_static_gate_of_ci() -> None:
+    """Given a commit that changes a Markdown file and a test module
+    When it is pushed
+    Then each static gate ran, those on changed lines and modules against main
+    """
+    repo = Repository()
+    base = repo.git("rev-parse", "main").stdout.strip()
+    repo.commit(**{"README.md": "The drawer.", "tests/unit/test_cabinet.py": "# garnet"})
+    assert repo.push("origin", "main").returncode == 0
+    assert "uv sync -q --locked --all-extras [" in repo.commands()
+    assert "uvx ruff check . [" in repo.commands()
+    assert "uv run -q scripts/check_suppressions.py [" in repo.commands()
+    assert "uv run -q pyrefly check [" in repo.commands()
+    assert "uv run -q scripts/test_drawer.py [" in repo.commands()
+    assert f"uv run -q scripts/check_wrap.py --since {base} [" in repo.commands()
+    assert "uv run -q scripts/testrules.py tests/unit/test_cabinet.py [" in repo.commands()
+
+
+def test_each_red_static_gate_stops_the_push() -> None:
+    """Given a commit that changes a test module
+    When it is pushed once per static gate, with that gate red
+    Then no push succeeded and the remote's main did not move
+    """
+    repo = Repository()
+    base = repo.git("rev-parse", "main").stdout.strip()
+    repo.commit(**{"tests/unit/test_cabinet.py": "# garnet"})
+    assert [gate for gate in PUSH_GATES if repo.push("origin", "main", red=gate).returncode == 0] == []
+    assert base in repo.remote_branches()
+
+
+def test_the_environment_of_the_developer_does_not_reach_the_gates_of_a_push() -> None:
+    """Given a shell with an active virtual environment and a project environment for uv
+    When a source change is pushed
+    Then the suite ran and no command saw either
+    """
+    repo = Repository()
+    repo.environment |= {"VIRTUAL_ENV": "/cabinet", "UV_PROJECT_ENVIRONMENT": "/cabinet"}
+    repo.commit(**{"src/cabinet.py": "garnet"})
+    assert repo.push("origin", "main").returncode == 0
+    assert SUITE in repo.commands()
+    assert "/cabinet" not in repo.commands()
+
+
 def test_without_a_known_base_the_suite_runs() -> None:
     """Given a clone that knows no remote main and a commit on a workflow only
     When it is pushed to a new branch
@@ -362,6 +438,31 @@ def test_a_commit_runs_the_test_rules_on_the_staged_test_modules_only() -> None:
     assert "testrules.py tests/unit/test_drawer.py [" in repo.commands()
 
 
+def test_a_commit_runs_every_static_check() -> None:
+    """Given a staged change
+    When it is committed
+    Then the staged lines, the suppressions and the types with every extra were checked
+    """
+    repo = Repository()
+    repo.write(**{"README.md": "The drawer."})
+    assert repo.commit_with_hooks("-a").returncode == 0
+    assert "/scripts/check_wrap.py --staged [" in repo.commands()
+    assert "uv run -q scripts/check_suppressions.py [" in repo.commands()
+    assert "uv run -q --frozen --all-extras --project " in repo.commands()
+
+
+def test_each_red_static_check_stops_the_commit() -> None:
+    """Given a changed test module
+    When it is committed once per static check, with that check red
+    Then no commit succeeded and the branch did not move
+    """
+    repo = Repository()
+    base = repo.git("rev-parse", "main").stdout
+    repo.write(**{"tests/unit/test_cabinet.py": "# garnet"})
+    assert [gate for gate in COMMIT_GATES if repo.commit_with_hooks("-a", red=gate).returncode == 0] == []
+    assert repo.git("rev-parse", "main").stdout == base
+
+
 def test_a_finding_stops_the_commit() -> None:
     """Given a staged change that ruff rejects
     When it is committed
@@ -388,7 +489,7 @@ def main() -> int:
     ]
     with tempfile.TemporaryDirectory(prefix="githooks-tests-") as folder:
         tempfile.tempdir = folder  # every scratch repository goes with this folder
-        with ThreadPoolExecutor(max_workers=4) as pool:  # a test only waits for git: 4 s, 14 s in turn
+        with ThreadPoolExecutor(max_workers=4) as pool:  # a test only waits for git: 8 s, 28 s in turn
             problems = list(pool.map(failure, [test for _, test in tests]))
     failed = [(name, problem) for (name, _), problem in zip(tests, problems, strict=True) if problem is not None]
     for name, problem in failed:
