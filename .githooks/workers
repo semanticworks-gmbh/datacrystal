@@ -1,0 +1,7 @@
+#!/bin/sh
+# Prints the number of test workers: half the cores, at least two, so the machine stays usable during a push.
+# $1 stands in for the machine's core count.
+cores=${1:-$(getconf _NPROCESSORS_ONLN)}
+workers=$((cores / 2))
+[ "$workers" -ge 2 ] || workers=2
+echo "$workers"

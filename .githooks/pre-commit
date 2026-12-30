@@ -1,0 +1,33 @@
+#!/bin/sh
+# A commit runs the static checks, about two seconds (standard git-hooks in STANDARDS.md).
+# They read an export of the index: exactly what the commit will hold, so an unstaged edit neither hides nor causes a finding.
+hooks=$(cd "$(dirname "$0")" && pwd) || exit 1
+root=$PWD
+index=$(mktemp -d "${TMPDIR:-/tmp}/datacrystal-commit.XXXXXX") || exit 1
+trap 'rm -rf "$index"' EXIT
+trap 'exit 130' HUP INT TERM
+
+# `git commit -a` and `git commit <path>` stage into an index of their own, which GIT_INDEX_FILE names:
+# every git command that reads the index runs before the variables are unset.
+git checkout-index --all --prefix="$index/" || exit 1
+test_modules=$("$hooks/test-modules" --cached) || exit 1
+failed=
+echo "pre-commit: one sentence per line"
+uv run -q "$index/scripts/check_wrap.py" --staged || failed=1
+# shellcheck disable=SC2046  # one name per word
+unset $(git rev-parse --local-env-vars)
+
+cd "$index" || exit 1
+echo "pre-commit: ruff"
+uvx ruff check . || failed=1
+echo "pre-commit: suppressions"
+uv run -q scripts/check_suppressions.py || failed=1
+if [ -n "$test_modules" ]; then
+  echo "pre-commit: test rules"
+  printf '%s\n' "$test_modules" | xargs uv run -q scripts/testrules.py || failed=1
+fi
+echo "pre-commit: pyrefly"
+# --frozen: a hook never rewrites the working tree's uv.lock.
+uv run -q --frozen --project "$root" pyrefly check || failed=1
+
+[ -z "$failed" ] || { echo "pre-commit: fix the findings above and stage the fix; never --no-verify (standard git-hooks)" >&2; exit 1; }
