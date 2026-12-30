@@ -3,6 +3,7 @@
 # Each pushed commit is checked in a temporary clone, never in the working tree: an uncommitted edit, a file nobody added
 # or another branch being checked out cannot change the verdict, and the tree stays free for work while the tests run.
 remote=$1
+hooks=$(cd "$(dirname "$0")" && pwd) || exit 1
 
 # Git hands a hook its GIT_DIR and the like; a git command in the clone or in a test must not inherit them.
 # The two others would make uv sync the clone into the developer's own environment.
@@ -69,7 +70,9 @@ while read -r _ local_sha remote_ref remote_sha; do
   find_changes "$commit" "$remote_sha"
   [ -n "$changes" ] || { say "$remote_ref adds no change to check"; continue; }
   with_suite=
-  [ -z "$(printf '%s\n' "$changes" | "$root/.githooks/relevant")" ] || with_suite=suite
+  # A filter that cannot run has not shown that the suite may be skipped.
+  selected=$(printf '%s\n' "$changes" | "$hooks/relevant") || selected=unknown
+  [ -z "$selected" ] || with_suite=suite
   # A branch and a tag on one commit are checked once.
   case $checked in *"$commit:suite"* | *"$commit:$with_suite "*) continue ;; esac
   say "$remote_ref: checking commit $(git rev-parse --short "$commit"), not the working tree"
