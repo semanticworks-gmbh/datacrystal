@@ -468,8 +468,8 @@ The contract ([ADR-001](design/ADR-001-concurrency-contract.md)) is **owner conf
 - One writing process per store, enforced by the lease lock.
   Notably: `uvicorn --workers 4` means four processes — run datacrystal apps with **workers = 1** (how that scales anyway: [SCALING.md](design/SCALING.md)).
 - If the OS pauses your process long enough for the lease to expire and be taken over, its commits raise `LeaseLostError` and write nothing.
-  The commit itself checks: it is refused when another writer already committed the same TID, even before the lease refresh (every third of `lock_ttl`, about 3.3 s by default) notices the takeover.
-  If the paused process commits first, the new writer is the one refused; either way only one of the two commits, and the refused store stays refused until you close it and open it again.
+  The commit itself checks: it is refused when another writer has committed since this store last did, even before the lease refresh (every third of `lock_ttl`, about 3.3 s by default) notices the takeover.
+  If the paused process commits first, the new writer is the one refused; either way only one of the two commits, and the refused store stays refused, also after `discard()`, until you close it and open it again.
   Reads are not refused: a stale store can return a mix of its own live entities and the new writer's records.
 - Foreign threads **ship work to the owner** instead of touching the graph: `store.submit(fn)` returns a `concurrent.futures.Future`.
   The owner runs pending submissions whenever it next calls into the store, or explicitly via `store.run_pending()`; under `aopen()` the event loop is woken instead, no owner call needed.
