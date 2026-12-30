@@ -8,6 +8,7 @@
 Usage:
     uv run scripts/check_wrap.py README.md docs/tutorial.md   # whole files
     uv run scripts/check_wrap.py --since origin/main          # the lines this branch added
+    uv run scripts/check_wrap.py --staged                     # the lines the next commit adds
 
 Copied from tetrahedron's tools/architecture/office.py (wrap_errors, cmd_wrap).
 """
@@ -75,17 +76,29 @@ def git(*args: str) -> str:
     return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
 
 
-def check(paths: list[Path], since: str | None = None) -> int:
-    """Print every finding to stderr and return the exit code."""
-    if since:
-        names = git("diff", "--name-only", "--diff-filter=d", f"{since}...HEAD", "--", "*.md", "llms.txt").split()
-        paths = [Path(name) for name in names]
-    found = [
-        f"{path}: {problem}"
-        for path in paths
-        for problem in wrap_errors(path.read_text(encoding="utf-8"))
-        if not since or touches_added(problem, added_lines(git("diff", "-U0", f"{since}...HEAD", "--", str(path))))
+def added_problems(diff_range: str, revision: str) -> list[str]:
+    """List the findings on the lines `git diff <diff_range>` adds, read at `revision`.
+
+    The contents come from git, never from the working tree: an uncommitted edit shifts the lines.
+    """
+    names = git("diff", "--name-only", "--diff-filter=d", diff_range, "--", "*.md", "llms.txt").splitlines()
+    return [
+        f"{name}: {problem}"
+        for name in names
+        for added in [added_lines(git("diff", "-U0", diff_range, "--", name))]
+        for problem in wrap_errors(git("show", f"{revision}:{name}"))
+        if touches_added(problem, added)
     ]
+
+
+def check(paths: list[Path], since: str | None = None, *, staged: bool = False) -> int:
+    """Print every finding to stderr and return the exit code."""
+    if staged:
+        found = added_problems("--cached", "")
+    elif since:
+        found = added_problems(f"{since}...HEAD", "HEAD")
+    else:
+        found = [f"{path}: {problem}" for path in paths for problem in wrap_errors(path.read_text(encoding="utf-8"))]
     for line in found:
         print(f"✗ {line}", file=sys.stderr)
     return 1 if found else 0
@@ -96,10 +109,11 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("paths", nargs="*", type=Path)
     parser.add_argument("--since", help="check only the lines added since this ref, in every Markdown file and llms.txt changed")
+    parser.add_argument("--staged", action="store_true", help="check only the lines the index adds to HEAD")
     args = parser.parse_args()
-    if not args.paths and not args.since:
-        parser.error("needs files or --since <ref>")
-    return check(args.paths, args.since)
+    if not args.paths and not args.since and not args.staged:
+        parser.error("needs files, --since <ref> or --staged")
+    return check(args.paths, args.since, staged=args.staged)
 
 
 if __name__ == "__main__":
