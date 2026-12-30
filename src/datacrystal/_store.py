@@ -291,7 +291,7 @@ class Store:
         self._lock = lock
         self._owner = threading.get_ident()
         self._closed = False
-        self._superseded = False  # a refused P2 is final, even after discard() re-reads the TIDs
+        self._superseded = False  # another writer committed: final, even once discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
         self._dirty: dict[int, Any] = {}
@@ -506,10 +506,15 @@ class Store:
         A discarded NEW entity is untracked again (no OID): ``store()`` it to write it.
         """
         self._enter()
+        first_unallocated_tid = self._alloc.tid_watermark
         for oid, new_entity in [*self._new.items(), *self._cancelled_new.items()]:
             detach(new_entity)
             self._restore_prestamp_labels(oid, new_entity)
         self._refresh_from_backend()
+        # A TID this store never allocated is another writer's: adopting its sequence would let
+        # this one commit without the lease (invariant 10). A follower never commits locally.
+        if self._alloc.tid_watermark > first_unallocated_tid:
+            self._superseded = True
         return self._last_tid
 
     def committing(self, *, retries: int = 3) -> Iterator[_CommitAttempt]:

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable, Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
@@ -17,11 +18,27 @@ import pytest
 
 import datacrystal as dc
 from datacrystal._storage.memory import MemoryBackend
+from datacrystal._storage.protocol import CommitBatch, StorageBackend
+from datacrystal._storage.sqlite import SqliteBackend
 from datacrystal.testing import CountingConsumer
 from tests.conftest import Mineral
 
 WriterOpener = Callable[[], dc.Store]
 LOCK_TTL_SECONDS = 600.0
+
+
+class _RefusesTheFirstBatch(MemoryBackend):
+    """Backend that refuses its first batch and would accept the same batch afterwards."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refusals = 1
+
+    def apply(self, batch: CommitBatch) -> None:
+        if self.refusals > 0:
+            self.refusals -= 1
+            raise dc.LeaseLostError("injected refusal")
+        super().apply(batch)
 
 
 class _Takeover(NamedTuple):
@@ -85,6 +102,17 @@ def open_writer(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Writ
         store.close()
 
 
+@pytest.fixture(params=["memory", "sqlite"])
+def backend_at_tid_1(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[StorageBackend]:
+    """Yield a bare backend that holds one commit."""
+    with closing(
+        MemoryBackend() if request.param == "memory" else SqliteBackend(tmp_path / "t.sqlite")
+    ) as backend:
+        backend.boot()
+        backend.apply(CommitBatch(tid=1, meta={"next_tid": "2"}))
+        yield backend
+
+
 @pytest.fixture
 def takeover(open_writer: WriterOpener) -> _Takeover:
     """Return a takeover in which neither writer has committed since."""
@@ -126,7 +154,7 @@ def test_commit_behind_a_new_writer_is_refused_before_the_lease_notices(
     Then the commit raises LeaseLostError
     And the stale writer is still at TID 1
     """
-    with pytest.raises(dc.LeaseLostError, match="another writer already committed up to TID 2"):
+    with pytest.raises(dc.LeaseLostError, match="the store is at TID 2, so another writer committed"):
         superseded.stale.commit()
 
     assert superseded.stale.last_tid == 1
@@ -162,7 +190,7 @@ def test_async_commit_behind_a_new_writer_is_refused(
     """
     stale = runner.run(_as_async(superseded.stale))
 
-    with pytest.raises(dc.LeaseLostError, match="another writer already committed up to TID 2"):
+    with pytest.raises(dc.LeaseLostError, match="the store is at TID 2, so another writer committed"):
         runner.run(stale.commit())
 
     superseded.taker.root[0].name = "rock crystal"
@@ -221,6 +249,23 @@ def test_refused_commit_stays_refused_on_retry(superseded: _Takeover) -> None:
 
 
 @pytest.mark.guarantee("INV-10")
+def test_refusal_is_final_even_if_the_store_would_accept_the_retry() -> None:
+    """A writer that is TIDs ahead would pass once the new writer has caught up with it.
+
+    Given a writer whose first commit was refused by a store that accepts the next one
+    When it commits again
+    Then the retry raises LeaseLostError
+    """
+    with dc.Store._from_backend(_RefusesTheFirstBatch()) as writer:
+        writer.store(Mineral(qid="Q1", name="quartz"))
+        with pytest.raises(dc.LeaseLostError, match="injected refusal"):
+            writer.commit()
+
+        with pytest.raises(dc.LeaseLostError, match="refusing to write"):
+            writer.commit()
+
+
+@pytest.mark.guarantee("INV-10")
 def test_discard_does_not_make_a_refused_writer_a_writer_again(superseded: _Takeover) -> None:
     """discard() re-reads the TID sequence, which alone would let the next commit pass.
 
@@ -235,6 +280,42 @@ def test_discard_does_not_make_a_refused_writer_a_writer_again(superseded: _Take
 
     with pytest.raises(dc.LeaseLostError, match="refusing to write"):
         superseded.stale.commit()
+
+
+@pytest.mark.guarantee("INV-10")
+def test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer(
+    superseded: _Takeover,
+) -> None:
+    """A rejected federation submit discards too, so a stale coordinator gets here on its own.
+
+    Given a stale writer that discarded after the taker committed, before any refusal
+    When it commits a new mineral
+    Then the commit raises LeaseLostError
+    And the taker, which holds the lease, commits TID 3
+    """
+    superseded.stale.discard()
+    superseded.stale.store(Mineral(qid="Q3", name="beryl"))
+
+    with pytest.raises(dc.LeaseLostError, match="refusing to write"):
+        superseded.stale.commit()
+
+    superseded.taker.root[0].name = "rock crystal"
+    assert superseded.taker.commit() == 3
+
+
+@pytest.mark.guarantee("INV-5")
+def test_batch_past_the_next_tid_is_refused(backend_at_tid_1: StorageBackend) -> None:
+    """A writer that lost count must not leave a gap in the sequence (invariant 5).
+
+    Given a backend at TID 1
+    When a batch with TID 3 is applied
+    Then it raises LeaseLostError
+    And the persisted next TID is still 2
+    """
+    with pytest.raises(dc.LeaseLostError, match="refusing to write TID 3"):
+        backend_at_tid_1.apply(CommitBatch(tid=3, meta={"next_tid": "4"}))
+
+    assert backend_at_tid_1.boot().meta["next_tid"] == "2"
 
 
 def test_refused_commit_delivers_no_delta(open_writer: WriterOpener) -> None:
