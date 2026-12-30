@@ -1337,10 +1337,10 @@ class Store:
     ) -> dict[int, StoredRecord]:
         """Enforce the ADR-008 write fence in P1, before the TID (R10); return the priors loaded.
 
-        Every buffered protected write must clear the record's current write floor; every changed
-        floor must be at most the committer's authority (R8). Root bypasses (R9), decided from the
-        principal alone; root commits still stamp. Denial raises ``WriteDeniedError`` with the
-        buffers intact; ``committing()`` never retries it.
+        Every buffered protected write must clear the record's current write floor; no commit may
+        set or strand a floor above the committer's authority (R8). Root bypasses (R9), decided
+        from the principal alone; root commits still stamp. Denial raises ``WriteDeniedError`` with
+        the buffers intact; ``committing()`` never retries it.
         See docs/design/ADR-008-permissions-contract.md, "Birth labels and the write fence".
         """
         p = self.principal
@@ -3354,9 +3354,16 @@ def _gate_persisted_record(p: Principal, oid: int, obj: LabelColumns, ti: TypeIn
 
 def _gate_label_changes(p: Principal, oid: int, obj: LabelColumns, ti: TypeInfo,
                         base: _Labels) -> None:
-    """Gate the staged groups and floors against the baseline and the principal's authority (R8)."""
+    """Gate the staged groups and floors against the baseline and the principal's authority (R8).
+
+    An unchanged floor is refused too when the staged groups take it out of the principal's reach:
+    set in one commit and stranded by a group change in the next, it would lock out the owner.
+    A floor already out of reach, such as an inherited one, blocks nothing.
+    See docs/design/ADR-008-permissions-contract.md, R8 amendment 2026-12-30.
+    """
     staged_groups = list(obj._dc_groups)
     ceiling = authority_towards(p, obj._dc_owner, staged_groups)
+    held_before = authority_towards(p, base[0], base[1])
     base_groups: set[int] = set(base[1])
     for g in set(staged_groups) - base_groups:
         if level(p, g) == NO_STANDING:
@@ -3367,11 +3374,19 @@ def _gate_label_changes(p: Principal, oid: int, obj: LabelColumns, ti: TypeInfo,
         ("read", obj._dc_read_floor, base[2]),
         ("write", obj._dc_write_floor, base[3]),
     ):
-        if staged != was and staged > ceiling:
+        if staged <= ceiling:
+            continue
+        if staged != was:
             _deny_write(p, f"cannot set {ti.cls.__name__} oid={oid} {label_name} "
                            f"floor to {staged}: your own authority towards the "
                            f"record is {ceiling} (R8 ceiling — a label write is "
                            "a write, bounded by what you hold)")
+        if held_before >= staged:
+            _deny_write(p, f"cannot change the groups of {ti.cls.__name__} oid={oid}: its "
+                           f"{label_name} floor {staged} would end up above your own authority "
+                           f"towards the record, {held_before} before the change and {ceiling} "
+                           "after it (R8 ceiling — lower the floor in the same commit, or keep "
+                           "the record in a group where you reach it)")
 
 
 def _gate_actor_memberships(p: Principal, actor: Actor, prior_m: dict[int, int]) -> None:

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Annotated
 
 import pytest
@@ -25,6 +26,7 @@ OWNER_STAFF = dc.Principal(uid=2, memberships={TEAM: dc.STAFF})
 CURATOR = dc.Principal(uid=4, memberships={TEAM: dc.CURATOR})
 AGENT_900 = dc.Principal(uid=900, memberships={TEAM: dc.AGENT})
 OUTSIDER = dc.Principal(uid=7, memberships={ORG: dc.EXECUTIVE})  # exec, wrong group
+ORG_ADMIN = dc.Principal(uid=5, memberships={TEAM: dc.VIEWER, ORG: dc.ADMIN})
 STORE_ADMIN = dc.Principal(uid=8, memberships={dc.WORLD: dc.ADMIN})
 ROOT = dc.Principal(uid=99, memberships={dc.WORLD: dc.EXECUTIVE})
 FAKE_ROOT = dc.Principal(uid=0, memberships={dc.WORLD: dc.EXECUTIVE})  # R7a
@@ -65,6 +67,38 @@ def _curated_contact(store: dc.Store, name: str = "Meyer") -> Contact:
         dc.protect(contact, write=dc.CURATOR)
         store.commit()
     return contact
+
+
+def _contact_with_an_org_admin_floor(store: dc.Store) -> Contact:
+    """Commit a staff owner's TEAM contact that ORG_ADMIN then shared into ORG with write=ADMIN."""
+    with store.acting_as(OWNER_STAFF):
+        contact = Contact(name="Meyer")
+        store.store(contact)
+        dc.share(contact, TEAM, read=dc.VIEWER, write=dc.VIEWER)
+        store.commit()
+    with store.acting_as(ORG_ADMIN):
+        dc.share(contact, ORG, read=dc.VIEWER, write=dc.ADMIN)
+        store.commit()
+    return contact
+
+
+def _with_groups(contact: Contact, *added: int) -> dc.Permissions:
+    """Return the contact's label with groups added and both floors kept."""
+    label: dc.Permissions = contact.dc_permissions  # pyrefly: ignore[missing-attribute]
+    return replace(label, groups=(*label.groups, *added))
+
+
+def _child_of_a_curator_only_parent(store: dc.Store) -> Contact:
+    """Commit, as the acting principal, a child of a TEAM parent with read=CURATOR, write=AGENT."""
+    child = Contact(name="child")
+    with store.acting_as(CURATOR):
+        parent = Contact(name="parent")
+        store.store(parent)
+        dc.share(parent, TEAM, read=dc.CURATOR, write=dc.AGENT)
+        store.commit()
+    parent.link = dc.Lazy.of(child)
+    store.commit()
+    return child
 
 
 def _register_bot_agent(store: dc.Store, memberships: dict[int, int]) -> None:
@@ -379,6 +413,154 @@ class TestCeiling:
             store.commit()
         with store.acting_as(OWNER_STAFF):
             contact.org = "owner back in"
+            committed = store.commit()
+        assert committed is not None
+
+
+class TestFloorStaysInReach:
+    """A group change may not leave a floor above the committer's own authority.
+
+    ADR-008 R8, amendment 2026-12-30: judged only when a floor changed, the ceiling was passed in
+    two commits, one that set the floor where it was allowed and one that changed the groups.
+    """
+
+    def test_unshare_that_strands_the_floor_is_denied(self, store: dc.Store) -> None:
+        """Given a contact an ORG admin with VIEWER in TEAM shared into ORG with an admin floor
+        When the admin unshares ORG and commits
+        Then the commit raises WriteDeniedError naming the group change
+        """
+        contact = _contact_with_an_org_admin_floor(store)
+        with store.acting_as(ORG_ADMIN):
+            dc.unshare(contact, ORG)
+            with pytest.raises(dc.WriteDeniedError, match="cannot change the groups"):
+                store.commit()
+            store.discard()
+
+    def test_denied_unshare_keeps_the_committed_label(self, store: dc.Store) -> None:
+        """Given an ORG admin whose unshare of ORG would strand the admin floor
+        When the commit is denied and discarded
+        Then the committed record keeps both groups and the admin floor
+        """
+        contact = _contact_with_an_org_admin_floor(store)
+        with store.acting_as(ORG_ADMIN):
+            dc.unshare(contact, ORG)
+            with pytest.raises(dc.WriteDeniedError):
+                store.commit()
+            store.discard()
+        with store.snapshot(principal=ROOT) as snapshot:
+            committed = snapshot.query(CONTACT.name == "Meyer")[0].fields()
+        assert committed["_dc_groups"] == (TEAM, ORG)
+        assert committed["_dc_write_floor"] == dc.ADMIN
+
+    def test_unshare_that_lowers_the_floor_lets_the_owner_edit(self, store: dc.Store) -> None:
+        """Given a contact an ORG admin with VIEWER in TEAM shared into ORG with an admin floor
+        When the admin unshares ORG and lowers the floor to VIEWER in one commit
+        Then the owner can edit the contact again
+        """
+        contact = _contact_with_an_org_admin_floor(store)
+        with store.acting_as(ORG_ADMIN):
+            dc.unshare(contact, ORG)
+            dc.protect(contact, write=dc.VIEWER)
+            store.commit()
+        with store.acting_as(OWNER_STAFF):
+            contact.org = "owner edit"
+            committed = store.commit()
+        assert committed is not None
+
+    @pytest.mark.parametrize("floor", ["read", "write"])
+    def test_share_that_strands_a_personal_best_floor_is_denied(
+        self, store: dc.Store, floor: str
+    ) -> None:
+        """Given an unshared contact whose owner set one floor to their admin level in ORG
+        When the owner adds TEAM, where they hold VIEWER, and commits
+        Then the commit raises WriteDeniedError naming that floor
+        """
+        with store.acting_as(ORG_ADMIN):
+            contact = Contact(name="mine")
+            store.store(contact)
+            dc.protect(contact, **{floor: dc.ADMIN})
+            store.commit()
+            contact.dc_permissions = _with_groups(contact, TEAM)  # pyrefly: ignore[missing-attribute]
+            with pytest.raises(dc.WriteDeniedError, match=f"its {floor} floor 500"):
+                store.commit()
+            store.discard()
+
+    def test_owner_edits_after_a_denied_share(self, store: dc.Store) -> None:
+        """Given an owner whose share would have put the admin floor above their own authority
+        When the denied share is discarded and the owner edits the contact
+        Then the edit commits
+        """
+        with store.acting_as(ORG_ADMIN):
+            contact = Contact(name="mine")
+            store.store(contact)
+            dc.protect(contact, write=dc.ADMIN)
+            store.commit()
+            label = contact.dc_permissions  # pyrefly: ignore[missing-attribute]
+            contact.dc_permissions = _with_groups(contact, TEAM)  # pyrefly: ignore[missing-attribute]
+            with pytest.raises(dc.WriteDeniedError):
+                store.commit()
+            contact.dc_permissions = label  # pyrefly: ignore[missing-attribute]
+            contact.org = "owner edit"
+            committed = store.commit()
+        assert committed is not None
+
+    def test_leaving_the_only_common_group_is_denied(self, store: dc.Store) -> None:
+        """Given a curated contact somebody else owns, shared with TEAM only
+        When the curator unshares TEAM and so loses all standing, then commits
+        Then the commit raises WriteDeniedError naming the group change
+        """
+        contact = _curated_contact(store)
+        with store.acting_as(CURATOR):
+            dc.unshare(contact, TEAM)
+            with pytest.raises(dc.WriteDeniedError, match="cannot change the groups"):
+                store.commit()
+            store.discard()
+
+    def test_sharing_wider_keeps_working(self, store: dc.Store) -> None:
+        """Given a contact with a curator floor in TEAM
+        When the curator also shares it with the world at the same floors
+        Then it is shared with both groups
+        """
+        contact = _curated_contact(store)
+        with store.acting_as(CURATOR):
+            dc.share(contact, dc.WORLD, read=dc.VIEWER, write=dc.CURATOR)
+            store.commit()
+        groups = contact.dc_permissions.groups  # pyrefly: ignore[missing-attribute]
+        assert groups == (TEAM, dc.WORLD)
+
+    def test_owner_unshares_within_reach(self, store: dc.Store) -> None:
+        """Given a contact its owner shared with TEAM at the owner's own level
+        When the owner unshares TEAM and commits
+        Then the contact is owner-only again
+        """
+        with store.acting_as(OWNER_STAFF):
+            contact = Contact(name="back to draft")
+            store.store(contact)
+            dc.share(contact, TEAM, read=dc.VIEWER, write=dc.STAFF)
+            store.commit()
+            dc.unshare(contact, TEAM)
+            store.commit()
+        assert contact.dc_permissions.groups == ()  # pyrefly: ignore[missing-attribute]
+
+    def test_child_inherits_a_floor_above_its_author(self, store: dc.Store) -> None:
+        """Given a parent readable from curator up and writable from agent up
+        When an agent links a new child to it and commits
+        Then the child has the curator read floor
+        """
+        with store.acting_as(AGENT_900):
+            child = _child_of_a_curator_only_parent(store)
+        read_floor = child.dc_permissions.read_floor  # pyrefly: ignore[missing-attribute]
+        assert read_floor == dc.CURATOR
+
+    def test_inherited_floor_never_blocks_a_later_edit(self, store: dc.Store) -> None:
+        """Given an agent's child that inherited a curator read floor
+        When the agent edits its org and shares it with the world, floors unchanged
+        Then the edit commits, the floor having been out of reach before
+        """
+        with store.acting_as(AGENT_900):
+            child = _child_of_a_curator_only_parent(store)
+            child.org = "agent edit"
+            child.dc_permissions = _with_groups(child, dc.WORLD)  # pyrefly: ignore[missing-attribute]
             committed = store.commit()
         assert committed is not None
 

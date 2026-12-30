@@ -237,6 +237,18 @@ else can see) while making the curation guarantee true once a record is shared.
 Reads are unaffected: `can_read_row` short-circuits on the owner clause before
 reaching `authority_towards`, so the boost never touched the read path.*
 
+*Amendment 2026-12-30 (floors stay in reach, security fix): R8 bounds every floor a principal sets, but the commit gate compared only CHANGED floors with the ceiling, computed from the STAGED groups.*
+*Two commits got around it.*
+*A principal with VIEWER in the record's group and ADMIN in another shared it into the other group with `write=ADMIN`, then unshared that group: the unchanged floor was not looked at again, stayed above their authority, and locked out the owner.*
+*The mirror case: the owner of an unshared record set a floor at their personal best, then shared the record into a group where they hold less.*
+***Ruled (owner, 2026-12-30): a group change that leaves a floor above your own authority is refused.***
+*For each floor above the ceiling the gate raises `WriteDeniedError` when the floor changed, or when the principal's authority towards the baseline label (the committed label, or the birth label of a new record) still reached it.*
+*A floor that was already out of reach and is unchanged stays allowed, so inherited labels and unrelated edits pass as before.*
+*Derived consequence: a non-owner cannot unshare a record from the last group that gives them standing, because every floor is above `NO_STANDING`; the owner, somebody who keeps standing, or root does it.*
+*To leave a group, lower the floor in the same commit.*
+*Root (R9) is unaffected.*
+*Not changed: a floor within the setter's authority may still exceed the owner's, which is the curation guarantee.*
+
 ### R9 · Break-glass: EXECUTIVE in WORLD = the audited root
 
 **Ruled:** a principal holding `EXECUTIVE` explicitly in the WORLD group is
@@ -451,12 +463,17 @@ These are the reasons the code carried as comments before they were trimmed.
 ### Birth labels and the write fence (R6, R8, R10)
 
 - `_dc_owner` is the acting uid and is never inherited, so a legacy container cannot mint owner=0 children. Groups and both floors copy from the enqueuing protected container at write time and then stay stable (tranquility); a record with no protected container keeps the inert R6 defaults.
-- Inheritance applies only to the untouched birth shape: non-default labels staged before `store()` (`dc.share`, `dc.protect`) win. A child left at the birth defaults is indistinguishable from untouched, so relabel after `store()` to force owner-only inside a shared container.
-- The gate's baseline for a new record is the birth or inherited labels, which are library policy and not the principal's grant, so only explicit verb changes on top are ceiling-checked. The baseline is keyed by OID, cleared with the buffer, and survives a denied commit so a fixed-up retry still has it.
+- Inheritance applies only to the untouched birth shape: non-default labels staged before `store()` (`dc.share`, `dc.protect`) win.
+  A child left at the birth defaults is indistinguishable from untouched, so relabel after `store()` to force owner-only inside a shared container.
+- The gate's baseline for a new record is the birth or inherited labels, which are library policy and not the principal's grant, so only the principal's own changes on top are judged against the ceiling (a changed floor, or a group change that takes a floor out of reach).
+  The baseline is keyed by OID, cleared with the buffer, and survives a denied commit so a fixed-up retry still has it.
 - F2: setting `_dc_owner` between `store()` and `commit()` would forge the birth owner and plant a record in a victim's space, so the birth owner is pinned as the persisted branch already pins ownership.
 - Ownership is immutable after birth except for root (R9). Otherwise any writer that clears the write floor could stage itself as owner, gain a permanent owner-read bypass, and mint its personal-best level into the R8 ceiling, which reads the staged owner.
-- F1: an Actor's `memberships` is authority, because `acting_as(uid)` turns a stored level into a live Principal. Every changed membership must therefore be at most the level the committer holds in that group, so minting `WORLD:EXECUTIVE` needs root. Lowering or removing never blocks.
-- Unchanged floors never block a pure content edit, which keeps `migrate()`'s verbatim re-stages legal. Root is decided from the principal alone and short-circuits before any prior I/O, but root commits still stamp.
+- F1: an Actor's `memberships` is authority, because `acting_as(uid)` turns a stored level into a live Principal.
+  Every changed membership must therefore be at most the level the committer holds in that group, so minting `WORLD:EXECUTIVE` needs root.
+  Lowering or removing never blocks.
+- An unchanged floor never blocks a pure content edit, whose groups are unchanged too, which keeps `migrate()`'s verbatim re-stages legal.
+  Root is decided from the principal alone and short-circuits before any prior I/O, but root commits still stamp.
 - Denial raises `WriteDeniedError` with the buffers intact (`discard()` or fix and retry); `committing()` never retries it, since denial is deterministic and not OCC.
 
 ### R11 write boundary and read backstop

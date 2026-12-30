@@ -38,6 +38,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   Closing a stale store leaves the new writer's `index.cache` alone.
 - A commit interrupted while it writes (Ctrl-C, or a cancelled `await store.commit()`) now waits for the write to end, however often it is interrupted, and then keeps or rolls back according to its outcome.
   Before, it always rolled back, so a batch that became durable was written a second time under the same TID.
+- **Security:** a principal can no longer get a floor above their own authority in two commits (ADR-008 R8, amendment 2026-12-30).
+  Sharing a protected record into a group where you hold ADMIN with an ADMIN floor and then unsharing that group left the floor behind and locked out the owner; an owner could do the same to themselves by sharing a draft into a group where they hold less.
+  Such a group change now raises `WriteDeniedError`; lower the floor in the same commit, or keep the group.
+  A non-owner can therefore no longer unshare a record from the last group that gives them standing.
+  Records already in this state are not repaired: root, or a principal who reaches the floor, lowers it.
 - `store.discard()` returns a new, never-committed entity to the untracked state (#213): it loses its OID, so a later `store()` allocates a fresh one and the next commit writes it.
   Before, the entity kept its OID while the allocator rewound, the next new entity took the same OID, and re-storing the discarded entity returned that OID and wrote nothing.
   The same holds for a new entity stored, deleted and then discarded, and a protected one gets back the labels it held before `store()` stamped or inherited them.
