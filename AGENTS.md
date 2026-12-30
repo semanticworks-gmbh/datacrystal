@@ -15,7 +15,8 @@ bump) — **never bump versions by hand** (a fitness gate enforces every mirror 
 
 ```
 uv sync --all-extras                 # env (Python 3.14 via .python-version; extras for their tests)
-uv run pytest -q                     # full suite incl. fitness gates + SIGKILL crash test
+git config core.hooksPath .githooks  # once per clone: static checks on commit, CI's static gates + the suite on push
+uv run pytest -q                     # full suite incl. fitness gates + SIGKILL crash test; faster: -n 4 --dist loadfile
 uvx ruff check .                     # lint, config in ruff.toml (line length 100)
 uv run pyrefly check                 # types on src, examples, benchmarks, tests — 0 errors, CI-gated
 uv run scripts/test_testrules.py     # the testrules self-tests
@@ -137,11 +138,11 @@ The checks and known limits of 3, 5 and 10 are in [`docs/design/GUARANTEES.md`](
 
 ## Style & gotchas
 
-- **The rules are in [`STANDARDS.md`](STANDARDS.md)** (self-documenting-code, typed-python, readable-tests, structured-logging, english-only, python-layout); cite them by slug.
+- **The rules are in [`STANDARDS.md`](STANDARDS.md)** (self-documenting-code, typed-python, readable-tests, git-hooks, structured-logging, english-only, python-layout); cite them by slug.
 - A rule's gate switches on in the wave named there: #191 docstring form and `print` in `src/`, #192 `Any`, complexity, magic values (on since #192).
 - The magic class-attribute query syntax (`Mineral.mohs >= 6`) is untypeable by design: use `dc.fields(Mineral)` in typed code, a Pyrefly suppression with its reason only in tests that deliberately exercise the magic path.
 - A Pyrefly suppression is one line with its reason; a `# noqa: <code> - <reason>` in `src/` is allowed only for BLE001 (a deliberate broad `except`), TRY004 (a documented exception type), UP007 (a runtime `Union`) and ANN401 (a public return or `__getattr__` that is dynamic by design), never as a blanket; `scripts/check_suppressions.py` gates it in CI.
 - Docstrings explain *why* and cite the design doc that ratified the behavior (self-documenting-code).
-- Commit/PR style: small logical commits; CI runs on PRs and pushes to main.
+- Commit/PR style: small logical commits; CI runs on ready PRs (Linux) and pushes to main (Linux and macOS); never `--no-verify` (git-hooks).
 - **Working with Sven**: on a genuine scope fork, ask 1–3 sharp questions first (he wants to be
   interviewed), then run autonomously. Prefer fixing a bug over documenting its workaround.
