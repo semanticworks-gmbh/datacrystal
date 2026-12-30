@@ -46,6 +46,7 @@ class _GatedApply:
         self.release = threading.Event()
         self.release.set()  # gating is opt-in per test
         self.apply_threads: list[int] = []
+        self.failures = 0
 
     def boot(self) -> BootInfo:
         return self.inner.boot()
@@ -64,6 +65,9 @@ class _GatedApply:
         self.entered.set()
         if not self.release.wait(timeout=10):
             raise TimeoutError("test forgot to release P2")
+        if self.failures > 0:
+            self.failures -= 1
+            raise OSError("injected P2 fault")
         self.inner.apply(batch)
 
     def read_view(self) -> StorageReadView:
@@ -96,6 +100,16 @@ async def _open_async_store(backend: _GatedApply | MemoryBackend) -> dc.AsyncSto
 async def _commit_is_pending_after_a_loop_turn(commit_task: asyncio.Task[int | None]) -> bool:
     finished, _ = await asyncio.wait([commit_task], timeout=0)
     return not finished
+
+
+async def _cancel_twice_then_release(parked: _ParkedCommit) -> None:
+    """Cancel the parked commit in two loop turns, then let its P2 run and wait for the task."""
+    parked.commit_task.cancel()
+    await _commit_is_pending_after_a_loop_turn(parked.commit_task)
+    parked.commit_task.cancel()
+    await _commit_is_pending_after_a_loop_turn(parked.commit_task)
+    parked.backend.release.set()
+    await asyncio.wait({parked.commit_task}, timeout=10)
 
 
 async def _result_of(future: Future[int]) -> int:
@@ -152,7 +166,7 @@ def parked_commit(runner: asyncio.Runner) -> Iterator[_ParkedCommit]:
         raise TimeoutError("the commit's P2 never entered the backend")
     yield _ParkedCommit(astore, backend, quartz, commit_task)
     backend.release.set()
-    runner.run(asyncio.wait_for(commit_task, 10))
+    runner.run(asyncio.wait({commit_task}, timeout=10))
     astore.close()
 
 
@@ -162,6 +176,40 @@ def async_dir_store(runner: asyncio.Runner, tmp_path: Path) -> dc.AsyncStore:
     astore = runner.run(dc.aopen(tmp_path / "s", lock_ttl=0.5))
     astore.store(Mineral(qid="Q43010", name="quartz", crystal_system="trigonal"))
     return astore
+
+
+def test_commit_after_a_cancelled_durable_commit_takes_the_next_tid(
+    runner: asyncio.Runner, parked_commit: _ParkedCommit
+) -> None:
+    """Rolling a durable batch back would reuse its TID, which the backend refuses for good.
+
+    Given a commit cancelled twice while its P2 was running and still became durable
+    When quartz is renamed and the store commits again
+    Then the first commit reports its cancellation
+    And the second commit returns TID 2
+    """
+    runner.run(_cancel_twice_then_release(parked_commit))
+    parked_commit.quartz.name = "rock crystal"
+
+    tid = runner.run(parked_commit.astore.commit())
+
+    assert parked_commit.commit_task.cancelled()
+    assert tid == 2
+
+
+def test_commit_after_a_cancelled_failed_commit_reuses_the_tid(
+    runner: asyncio.Runner, parked_commit: _ParkedCommit
+) -> None:
+    """Given a commit cancelled while its P2 was running, which then failed
+    When the store commits again
+    Then the commit returns TID 1
+    """
+    parked_commit.backend.failures = 1
+    runner.run(_cancel_twice_then_release(parked_commit))
+
+    tid = runner.run(parked_commit.astore.commit())
+
+    assert tid == 1
 
 
 def test_aopen_commit_returns_a_tid(

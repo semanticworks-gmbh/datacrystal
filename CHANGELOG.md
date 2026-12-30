@@ -33,6 +33,8 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 ### Fixed
 
 - The reference no longer promises `LeaseLostError` on the very next commit after a takeover: the store notices at the next lease refresh, and a commit before that still succeeds and can overwrite the new writer's records (documentation only).
+- A commit interrupted while it writes (Ctrl-C, or a cancelled `await store.commit()`) now waits for the write to end and then keeps or rolls back according to its outcome.
+  Before, it always rolled back, so a batch that became durable was written a second time under the same TID.
 - `store.discard()` returns a new, never-committed entity to the untracked state (#213): it loses its OID, so a later `store()` allocates a fresh one and the next commit writes it.
   Before, the entity kept its OID while the allocator rewound, the next new entity took the same OID, and re-storing the discarded entity returned that OID and wrote nothing.
   The same holds for a new entity stored, deleted and then discarded, and a protected one gets back the labels it held before `store()` stamped or inherited them.

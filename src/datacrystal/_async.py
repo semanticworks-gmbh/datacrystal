@@ -175,17 +175,14 @@ class AsyncStore:
         capture = store._p1_capture()  # P1: strictly before the first await  # ADR-001: async commit drives the sync engine's three phases
         if capture is None:
             return None
+        # P2 blocks the loop only in the inline fallback (a non-serialized sqlite3 build)
+        applied = asyncio.wrap_future(store._start_p2(capture.batch), loop=self._loop)
         try:
-            if store._p2_inline:  # ADR-001: async commit drives the sync engine's three phases
-                # degenerate fallback (non-serialized sqlite3 build): same
-                # phases, loop-blocking I/O — loud in docs, rare in practice
-                store._backend.apply(capture.batch)  # ADR-001: async commit drives the sync engine's three phases
-            else:
-                await self._loop.run_in_executor(
-                    store._io_executor(), store._backend.apply, capture.batch  # ADR-001: async commit drives the sync engine's three phases
-                )
-        except BaseException:
-            store._p2_rollback(capture)  # ADR-001: async commit drives the sync engine's three phases
+            await asyncio.wait({applied})  # unlike awaiting the future, cancelling this keeps P2
+            applied.result()
+        except (Exception, asyncio.CancelledError):
+            await _wait_until_done(applied)
+            store._settle_p2(capture, applied.exception())
             raise
         return store._p3_finalize(capture)  # ADR-001: async commit drives the sync engine's three phases
 
@@ -214,6 +211,15 @@ class AsyncStore:
 
     def __repr__(self) -> str:
         return f"<datacrystal.AsyncStore {self._store!r}>"
+
+
+async def _wait_until_done(applied: asyncio.Future[None]) -> None:
+    """Wait for a running P2 through any number of cancellations; only its outcome settles."""
+    while not applied.done():
+        try:
+            await asyncio.wait({applied})
+        except asyncio.CancelledError:
+            continue
 
 
 class _Transaction:

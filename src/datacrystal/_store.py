@@ -702,7 +702,7 @@ class Store:
         if self._index_cache is not None:
             blobs = self._index.dump_for_cache()
             reverse = self._index.dump_reverse()  # #63: cache incoming()'s index too
-            if blobs or reverse is not None:
+            if (blobs or reverse is not None):
                 self._index_cache.write(self._last_tid, blobs, reverse)
         self._backend.close()
         if self._lock is not None:
@@ -959,8 +959,8 @@ class Store:
             del self._pending_upserts[(ti.cls, field, value)]
         return None
 
-    # Commit: _p1_capture (validate, TID, flip state clean, build delta), _run_p2 (backend I/O,
-    # _p2_rollback on failure), _p3_finalize (indexes, fingerprints, last_tid), _deliver.
+    # Commit: _p1_capture (validate, TID, flip state clean, build delta), _start_p2 (backend I/O,
+    # _settle_p2 on failure), _p3_finalize (indexes, fingerprints, last_tid), _deliver.
     def commit(self) -> int | None:
         """Atomically persist all buffered changes; return the new TID, or ``None`` if none.
 
@@ -975,10 +975,11 @@ class Store:
         capture = self._p1_capture()
         if capture is None:
             return None
+        applied = self._start_p2(capture.batch)
         try:
-            self._run_p2(capture.batch)
+            applied.result()
         except BaseException:
-            self._p2_rollback(capture)
+            self._settle_p2(capture, applied.exception())
             raise
         return self._p3_finalize(capture)
 
@@ -1359,12 +1360,29 @@ class Store:
                            f"principal ({base[0]}), never assigned by hand (R6)")
         return base
 
-    def _run_p2(self, batch: CommitBatch) -> None:
-        """P2: backend I/O on bytes only, off the owner thread."""
-        if self._p2_inline:
+    def _start_p2(self, batch: CommitBatch) -> Future[None]:
+        """P2: backend I/O on bytes only, off the owner thread (already done when inline)."""
+        applied: Future[None] = Future()
+        try:
+            if not self._p2_inline:
+                return self._io_executor().submit(self._backend.apply, batch)
             self._backend.apply(batch)
+        except BaseException as exc:  # noqa: BLE001 - carried by the future, commit() raises it
+            applied.set_exception(exc)
         else:
-            self._io_executor().submit(self._backend.apply, batch).result()
+            applied.set_result(None)
+        return applied
+
+    def _settle_p2(self, capture: _Capture, failure: BaseException | None) -> None:
+        """Bring the engine in line with a P2 the commit could not simply return from.
+
+        An interrupt or a cancelled task ends the wait, not the apply on the IO thread. A batch
+        that became durable is finalized: rolling it back would write its TID a second time.
+        """
+        if failure is None:
+            self._p3_finalize(capture)
+            return
+        self._p2_rollback(capture)
 
     def _p2_rollback(self, capture: _Capture) -> None:
         """Compensate a failed P2: re-buffer the captured set and reuse the TID (invariant 5).

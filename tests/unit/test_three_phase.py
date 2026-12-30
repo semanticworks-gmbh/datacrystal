@@ -10,6 +10,7 @@ records on retry).
 
 from __future__ import annotations
 
+import signal
 import threading
 from collections.abc import Callable, Iterator
 
@@ -28,6 +29,7 @@ from datacrystal._storage.protocol import (
 from tests.conftest import Mineral
 
 StoreFactory = Callable[[], dc.Store]
+_NEVER = threading.Event()  # waiting on it is a bounded pause, so the owner is inside its wait
 
 
 class _Recording:
@@ -72,6 +74,31 @@ class _FailNTimes(_Recording):
             self.failures -= 1
             raise OSError("injected P2 fault")
         super().apply(batch)
+
+
+class _InterruptsTheOwner(_FailNTimes):
+    """Backend that sends the owner a Ctrl-C while its first apply() is still running."""
+
+    def __init__(self, inner: StorageBackend, failures: int) -> None:
+        super().__init__(inner, failures)
+        self.owner = threading.get_ident()
+        self.interrupts = 1
+
+    def apply(self, batch: CommitBatch) -> None:
+        if self.interrupts > 0:
+            self.interrupts -= 1
+            _NEVER.wait(0.05)
+            signal.pthread_kill(self.owner, signal.SIGINT)
+            _NEVER.wait(0.05)
+        super().apply(batch)
+
+
+@pytest.fixture
+def ctrl_c_raises() -> Iterator[None]:
+    """Raise KeyboardInterrupt on SIGINT, which a job started in the background ignores."""
+    inherited = signal.signal(signal.SIGINT, signal.default_int_handler)
+    yield
+    signal.signal(signal.SIGINT, inherited)
 
 
 def test_first_commit_applies_off_the_owner_thread() -> None:
@@ -171,6 +198,65 @@ def test_retry_after_failed_dirty_p2_persists_the_rename() -> None:
     assert found is not None
     assert found.name == "rock crystal"
     reopened.close()
+
+
+@pytest.mark.usefixtures("ctrl_c_raises")
+def test_commit_after_an_interrupted_durable_commit_takes_the_next_tid() -> None:
+    """Rolling a durable batch back would reuse its TID, which the backend refuses for good.
+
+    Given a commit interrupted by Ctrl-C whose batch still became durable at TID 1
+    When the mineral is renamed and the store commits again
+    Then the commit returns TID 2
+    """
+    with dc.Store._from_backend(_InterruptsTheOwner(MemoryBackend(), failures=0)) as store:
+        quartz = Mineral(qid="Q1", name="quartz")
+        store.store(quartz)
+        with pytest.raises(KeyboardInterrupt):
+            store.commit()
+        quartz.name = "rock crystal"
+
+        tid = store.commit()
+
+        assert tid == 2
+
+
+@pytest.mark.usefixtures("ctrl_c_raises")
+def test_commit_after_an_interrupted_failed_commit_reuses_the_tid() -> None:
+    """Given a commit interrupted by Ctrl-C whose apply then failed
+    When the store commits again
+    Then the commit returns TID 1
+    And the mineral is found
+    """
+    quartz = Mineral(qid="Q1", name="quartz")
+    with dc.Store._from_backend(_InterruptsTheOwner(MemoryBackend(), failures=1)) as store:
+        store.store(quartz)
+        with pytest.raises(KeyboardInterrupt):
+            store.commit()
+
+        tid = store.commit()
+
+        assert tid == 1
+        assert store.get(Mineral, qid="Q1") is quartz
+
+
+def test_failed_inline_p2_is_raised_and_retried_at_the_same_tid() -> None:
+    """The fallback for a non-serialized sqlite3 build runs P2 on the owner thread.
+
+    Given a store with inline P2 whose first commit failed
+    When the store commits again
+    Then the commit returns TID 1
+    And the apply ran on the owner thread
+    """
+    backend = _FailNTimes(MemoryBackend(), failures=1)
+    with dc.Store(backend, None, p2_inline=True) as store:
+        store.store(Mineral(qid="Q1", name="quartz"))
+        with pytest.raises(OSError, match="injected P2 fault"):
+            store.commit()
+
+        tid = store.commit()
+
+    assert tid == 1
+    assert backend.apply_threads == [threading.get_ident()]
 
 
 def test_types_row_survives_a_failed_first_commit_of_a_type() -> None:
