@@ -48,11 +48,12 @@ def test_no_commit_passes_below_the_write_floor() -> None:
 
 @pytest.mark.guarantee("ADR8-R8")
 def test_no_commit_changes_the_owner() -> None:
-    """Given every principal and every persisted label of the scope
+    """Given every principal and every persisted or birth label of the scope
     When the real gate judges handing the record to another owner or to nobody
-    Then it allows none
+    Then it allows none, for a persisted record or for a new one
     """
     assert owner_changes(commit_gate, all_principals()) == []
+    assert owner_changes(birth_gate, all_principals()) == []
 
 
 def test_search_finds_the_two_commit_way_around_the_ceiling() -> None:
