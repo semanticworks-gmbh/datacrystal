@@ -467,7 +467,8 @@ The contract ([ADR-001](design/ADR-001-concurrency-contract.md)) is **owner conf
 - Touching live entities or the store from another thread raises `WrongThreadError` — immediately and loudly, never corrupting.
 - One writing process per store, enforced by the lease lock.
   Notably: `uvicorn --workers 4` means four processes — run datacrystal apps with **workers = 1** (how that scales anyway: [SCALING.md](design/SCALING.md)).
-- If the OS pauses your process long enough for the lease to expire and be taken over, the next commit raises `LeaseLostError` instead of risking two writers.
+- If the OS pauses your process long enough for the lease to expire and be taken over, commits raise `LeaseLostError` once the store notices.
+  It notices at the next lease refresh, every third of `lock_ttl` (about 3.3 s by default); a commit in between still succeeds and can overwrite what the new writer committed.
 - Foreign threads **ship work to the owner** instead of touching the graph: `store.submit(fn)` returns a `concurrent.futures.Future`.
   The owner runs pending submissions whenever it next calls into the store, or explicitly via `store.run_pending()`; under `aopen()` the event loop is woken instead, no owner call needed.
   Submission results must be plain data — a live entity in the result (even nested in a list/dict, or behind a `Lazy`) fails the future with `EntityEscapeError`.

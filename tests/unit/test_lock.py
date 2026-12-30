@@ -15,6 +15,7 @@ import pytest
 
 import datacrystal as dc
 from datacrystal._storage.lock import LeaseLock
+from tests.conftest import Mineral
 
 LockBuilder = Callable[..., LeaseLock]
 
@@ -82,6 +83,27 @@ def usurped_lease(lock_path: Path, new_lock: LockBuilder) -> LeaseLock:
     return lease
 
 
+@pytest.fixture
+def usurped_store(tmp_path: Path) -> Iterator[dc.Store]:
+    """Yield a store with one commit whose lease another process took over and that noticed."""
+    with dc.Store.open(tmp_path / "s", lock_ttl=0.15) as store:
+        store.store(Mineral(qid="Q1", name="quartz"))
+        store.commit()
+        lease = store._lock
+        if lease is None:
+            pytest.fail("a store on disk holds no lease")
+        deadline = time.monotonic() + 2.0
+        # rewritten until noticed: a refresh already under way may replace the first takeover
+        while not lease._lost.wait(timeout=0.02):
+            if time.monotonic() > deadline:
+                pytest.fail("the refresher did not notice the takeover within 2 seconds")
+            _write_holder_file(
+                tmp_path / "s" / "used.lock", {"pid": 2, "token": "intruder", "ts": time.time()}
+            )
+        yield store
+
+
+@pytest.mark.guarantee("INV-10")
 def test_second_open_fails_loudly_while_the_first_is_open(tmp_path: Path) -> None:
     """Given a store open in this process
     When the same directory is opened a second time
@@ -177,6 +199,7 @@ def test_fresh_foreign_host_lock_falls_back_to_ttl_and_stays_locked(
         lock.acquire()
 
 
+@pytest.mark.guarantee("INV-10")
 def test_lost_lease_is_detected(lock_path: Path, new_lock: LockBuilder) -> None:
     """Given an acquired lock with a short ttl
     When another process takes the lock file over
@@ -187,6 +210,21 @@ def test_lost_lease_is_detected(lock_path: Path, new_lock: LockBuilder) -> None:
     _write_holder_file(lock_path, {"pid": 2, "token": "intruder", "ts": time.time()})
     lease._lost.wait(timeout=2.0)
     assert lease.lost
+
+
+@pytest.mark.guarantee("INV-10")
+def test_commit_after_a_lost_lease_is_refused(usurped_store: dc.Store) -> None:
+    """Given a store at TID 1 that noticed another process took its lease
+    When it commits a new mineral
+    Then the commit raises LeaseLostError
+    And the store is still at TID 1
+    """
+    usurped_store.store(Mineral(qid="Q2", name="beryl"))
+
+    with pytest.raises(dc.LeaseLostError, match="refusing to write"):
+        usurped_store.commit()
+
+    assert usurped_store.last_tid == 1
 
 
 def test_release_after_a_lost_lease_keeps_the_intruders_lock_file(

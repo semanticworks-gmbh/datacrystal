@@ -26,6 +26,7 @@ def _env_with_hash_seed(seed: str) -> dict[str, str]:
     return {**os.environ, "PYTHONHASHSEED": seed}
 
 
+@pytest.mark.guarantee("INV-5")
 def test_same_process_replay_is_byte_identical() -> None:
     """Given the golden session
     When its delta stream is generated twice in one process
@@ -38,6 +39,7 @@ def test_same_process_replay_is_byte_identical() -> None:
 
 
 @pytest.mark.parametrize(("first_seed", "second_seed"), [("0", "42"), ("1", "271828")])
+@pytest.mark.guarantee("INV-5")
 def test_delta_stream_is_identical_across_hash_seeds(first_seed: str, second_seed: str) -> None:
     """Given the golden session generator run in child processes
     When it runs under two different PYTHONHASHSEED values

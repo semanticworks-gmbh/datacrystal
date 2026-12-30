@@ -57,6 +57,7 @@ packages = ["src/datacrystal"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ['guarantee(id): the test is a named check of this entry in docs/design/GUARANTEES.md']
 
 [tool.pyrefly]
 project-includes = ["src", "examples", "benchmarks", "tests"]

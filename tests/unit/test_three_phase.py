@@ -129,6 +129,7 @@ def test_failed_p2_consumes_no_tid() -> None:
         assert store.last_tid == 0
 
 
+@pytest.mark.guarantee("INV-5")
 def test_retry_after_failed_p2_reuses_the_first_tid() -> None:
     """Given a stored mineral whose first commit failed in P2
     When the store commits again
@@ -209,6 +210,7 @@ def test_unencodable_value_rejects_the_commit(store: dc.Store) -> None:
         store.commit()
 
 
+@pytest.mark.guarantee("INV-5")
 def test_rejected_commit_consumes_no_tid_and_keeps_the_buffers(store: dc.Store) -> None:
     """The rejection must burn no TID (gapless, invariant 5) and leave a fixed-up retry possible.
 
