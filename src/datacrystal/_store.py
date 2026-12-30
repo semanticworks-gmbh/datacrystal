@@ -279,6 +279,7 @@ class Store:
         self._lock = lock
         self._owner = threading.get_ident()
         self._closed = False
+        self._superseded = False  # a refused P2 is final, even after discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
         self._dirty: dict[int, Any] = {}
@@ -702,11 +703,20 @@ class Store:
         if self._index_cache is not None:
             blobs = self._index.dump_for_cache()
             reverse = self._index.dump_reverse()  # #63: cache incoming()'s index too
-            if (blobs or reverse is not None):
+            if (blobs or reverse is not None) and self._is_at_the_durable_watermark():
                 self._index_cache.write(self._last_tid, blobs, reverse)
         self._backend.close()
         if self._lock is not None:
             self._lock.release()
+
+    def _is_at_the_durable_watermark(self) -> bool:
+        """Report whether no other writer committed since; a stale cache would replace its own."""
+        view = self._backend.read_view()
+        try:
+            next_tid = int(view.boot().meta.get("next_tid", TID_BASE))
+        finally:
+            view.close()
+        return next_tid == self._last_tid + 1
 
     def __enter__(self) -> Self:
         return self
@@ -1066,7 +1076,7 @@ class Store:
                         deletes, encoded.blob_swaps)
 
     def _assert_lease_held(self) -> None:
-        if self._lock is not None and self._lock.lost:
+        if self._superseded or (self._lock is not None and self._lock.lost):
             raise LeaseLostError(
                 "this process lost the single-writer lease (paused too long?); "
                 "another process may own the store now — refusing to write"
@@ -1377,11 +1387,13 @@ class Store:
         """Bring the engine in line with a P2 the commit could not simply return from.
 
         An interrupt or a cancelled task ends the wait, not the apply on the IO thread. A batch
-        that became durable is finalized: rolling it back would write its TID a second time.
+        that became durable is finalized: rolling it back would reuse its TID and the backend
+        would refuse the retry as another writer's.
         """
         if failure is None:
             self._p3_finalize(capture)
             return
+        self._superseded = self._superseded or isinstance(failure, LeaseLostError)
         self._p2_rollback(capture)
 
     def _p2_rollback(self, capture: _Capture) -> None:

@@ -33,8 +33,8 @@ class StoreLockedError(DataCrystalError):
 class LeaseLostError(DataCrystalError):
     """This process lost the single-writer lease (e.g. after a long pause).
 
-    Another process may have taken over the store; writing further would risk
-    two-writer corruption, so the store refuses to commit.
+    Another process may have taken over the store, or already committed to it; writing further
+    would overwrite its records, so the store refuses to commit until it is opened again.
     """
 
 

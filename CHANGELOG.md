@@ -32,7 +32,9 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
-- The reference no longer promises `LeaseLostError` on the very next commit after a takeover: the store notices at the next lease refresh, and a commit before that still succeeds and can overwrite the new writer's records (documentation only).
+- A writer paused past its lease can no longer overwrite the records of the process that took the store over.
+  Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
+  A refused store stays refused, also after `discard()`, until it is closed and opened again, and closing it leaves the new writer's `index.cache` alone.
 - A commit interrupted while it writes (Ctrl-C, or a cancelled `await store.commit()`) now waits for the write to end and then keeps or rolls back according to its outcome.
   Before, it always rolled back, so a batch that became durable was written a second time under the same TID.
 - `store.discard()` returns a new, never-committed entity to the untracked state (#213): it loses its OID, so a later `store()` allocates a fresh one and the next commit writes it.

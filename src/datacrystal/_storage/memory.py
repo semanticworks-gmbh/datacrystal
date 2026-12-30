@@ -16,6 +16,7 @@ from typing import BinaryIO
 
 from datacrystal._errors import DanglingRefError, NewerStoreError
 from datacrystal._ids import FORMAT_VERSION
+from datacrystal._storage.fence import refuse_superseded_writer
 from datacrystal._storage.protocol import BootInfo, CommitBatch, StoredBlob, StoredRecord
 
 
@@ -122,6 +123,7 @@ class MemoryBackend:
 
     def apply(self, batch: CommitBatch) -> None:
         with self._lock:
+            refuse_superseded_writer(batch, self._meta.get("next_tid"))
             # Materialize streamed blobs first: consuming a source is the only step that can fail
             # (it may raise or lie about its size), so it precedes any state change and gives the
             # all-or-nothing atomicity sqlite gets from BEGIN IMMEDIATE/ROLLBACK.
