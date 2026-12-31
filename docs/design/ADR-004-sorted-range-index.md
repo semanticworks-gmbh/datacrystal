@@ -104,4 +104,7 @@ predicates from the index — a third deterministic planning rule, not an optimi
 - A sorted run is sorted at its first use, by a range or an `order_by`, and kept in order from then on (2026-12-31).
   A key that has no order against the rest puts the run back to unsorted, so a mix of types such as `int` and `str` raises `MixedTemporalIndexError` at a range or an `order_by`, no longer at a build.
   A durable commit must not fail on derived data, and a build that raises would also block the commit that repairs the mix, since a class with a `Unique` field needs its index in P1.
-  Mixed naive and aware datetimes, and `Decimal("NaN")`, are still refused at `commit()`.
+  `Decimal("NaN")` is still refused at `commit()`, and so is a commit that starts a mix of naive and aware datetimes (2027-01-01).
+  It starts one if it writes a convention that is new to the field while the other stays: in the commit itself, or in an object that the commit neither changes nor deletes.
+  A mix that is already stored stays editable, since refusing its objects would block every repair that takes more than one commit.
+  An index that is not built is still not built for this check, unless the commit itself holds both conventions; a mix can therefore get in before the first read of a class without a `Unique` field.

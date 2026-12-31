@@ -429,7 +429,9 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   This is a *third* deterministic planning rule, not an optimizer — `explain()` still shows exactly what answers from the index and what falls to a residual.
   On real data a range query drops from an O(extent) scan to a sorted slice (measured: a 6.2M-row "capacity ≥ 1 MW" went from ~20 s to ~85 ms). `datetime`/`date` are valid `dc.SortedIndex` key types (a timestamp field then answers range, `order_by`, **and** `==`/`.in_()` from the one index).
   Store timestamps **timezone-aware** (`datetime.now(timezone.utc)`); aware values order by their UTC instant, and `None` sorts last as usual.
-  Mixing naive and aware values on one temporal index raises `dc.MixedTemporalIndexError` at `commit()` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work.
+  A commit that starts a mix of naive and aware values in one temporal index raises `dc.MixedTemporalIndexError` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work, and one commit may change all values from one to the other.
+  A mix that is already stored does not block commits: its objects can be edited and repaired one by one, and until then only a range or an `order_by` on the field raises.
+  Such a mix comes from a field that became a `SortedIndex` later, or from commits before the first read of a class without a `dc.Unique` field: its index is not built yet, so a commit is compared with itself but not with the stored values.
   Other types that have no order among each other, such as `int` and `str`, are stored: `==`, `count()` and every other read answer, and only a range or an `order_by` on the field raises `dc.MixedTemporalIndexError` while the mix lasts.
   An indexed field refuses a value that cannot be a key (a dict, a tuple, a nested list, `Decimal("sNaN")`) with a `TypeError` at `commit()`, before the TID is allocated.
   `Decimal` is a valid key type for `dc.Index`, `dc.Unique` and `dc.SortedIndex` too, and a `Decimal` field compares with `Decimal` and `int` literals (`==`, `>`, `>=`, `<`, `<=`, `.in_()`); equal values with different exponents (`1.5`, `1.50`) are one key.
@@ -972,7 +974,7 @@ Everything derives from `dc.DataCrystalError`:
 | `NewerStoreError` | store written by a newer format version |
 | `CorruptRecordError` | a record failed its checksum — the file is damaged |
 | `QueryError` | malformed condition (two classes mixed, missing parentheses, …) |
-| `MixedTemporalIndexError` | a `SortedIndex` field mixes naive and aware `datetime`s (at `commit()`; store timestamps timezone-aware), or a range or `order_by` on it meets values without a common order, such as `int` and `str` |
+| `MixedTemporalIndexError` | a `SortedIndex` field mixes naive and aware `datetime`s (at the `commit()` that starts the mix; store timestamps timezone-aware), or a range or `order_by` on it meets values without a common order, such as `int` and `str` |
 | `DeletedEntityError` | write/`store()` on a `store.delete()`d instance — it is detached; create a new entity |
 | `DanglingRefError` | a reference to a deleted (or never-existing) record was followed (see [Deleting](#deleting)) |
 

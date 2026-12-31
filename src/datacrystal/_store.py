@@ -1204,10 +1204,9 @@ class Store:
             self._check_dangling_deletes(deletes, ref_entries or [])
         self._index.check_hashable(index_entries)
         self._index.check_unique(index_entries, deleted=set(self._deleted))
-        # #106 / ADR-004 §4: reject a SortedIndex datetime field mixing naive +
-        # aware values BEFORE the TID is allocated (gapless sequence, invariant 5)
-        # — a mixed sorted run would raise a bare TypeError deep in bisect/insort.
-        self._index.check_sorted_temporal(index_entries)
+        # #106 / ADR-004 §4: refuse a commit that starts a mix of naive and aware
+        # values in a SortedIndex datetime field, for which no order exists.
+        self._index.check_sorted_temporal(index_entries, deleted=self._deleted)
         # The write gate (ADR-008, W2-5) — the consistency-before-commit family:
         # a denial rejects like a unique violation, strictly pre-TID, and BEFORE
         # the encode loop (a denied commit must not stream-hash blob sources).

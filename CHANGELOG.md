@@ -51,6 +51,9 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   Before, it raised `TypeError` after it was durable, and rows of other classes were missing from their indexes, also after a reopen.
   While a mix is stored, only a range or an `order_by` on that field raises `MixedTemporalIndexError`; before, every read of the class raised after a reopen, and with a `Unique` field also the commit that repairs it.
   The same holds for a `Decimal("NaN")` stored before its field became a `SortedIndex` (`ValueError`).
+- Objects of a stored mix of naive and aware datetimes in a `SortedIndex` field can be edited, and the mix repaired in one commit or in steps; one commit may also change all values of a field from naive to aware.
+  Before, a commit was compared with one arbitrary stored value, or could not build the index of the mix, and was refused with `MixedTemporalIndexError`.
+  A commit that starts a new mix is still refused.
 - A value that cannot be an index key (a dict, a tuple, a nested list, `Decimal("sNaN")`) in an indexed field is refused with a `TypeError` before the TID is allocated.
   Before, the commit raised after it was durable or, with no index built yet, went through; from the next open on every read of the class raised.
 - Any other error while the indexes take in a durable commit drops them for a rebuild and logs `indexes_dropped`; the commit succeeds and consumers get its delta.
