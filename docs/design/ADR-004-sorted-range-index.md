@@ -101,3 +101,7 @@ predicates from the index — a third deterministic planning rule, not an optimi
 
 - `datetime` and `date` join the original str, int, float and bool key set (#106, which amends section 1; naive date and time were pre-authorized as range keys). Both are totally ordered and round-trip natively through the codec (aware datetimes as a UTC instant, naive ones as ISO text); the aware-versus-naive comparability fork is handled in the sorted run, not at the type gate.
 - `Decimal` joins them (#184): exact, totally ordered against `Decimal` and `int`, and round-tripped as its exact text by `DECIMAL_EXT_CODE`.
+- A sorted run is sorted at its first use, by a range or an `order_by`, and kept in order from then on (2026-12-31).
+  A key that has no order against the rest puts the run back to unsorted, so a mix of types such as `int` and `str` raises `MixedTemporalIndexError` at a range or an `order_by`, no longer at a build.
+  A durable commit must not fail on derived data, and a build that raises would also block the commit that repairs the mix, since a class with a `Unique` field needs its index in P1.
+  Mixed naive and aware datetimes, and `Decimal("NaN")`, are still refused at `commit()`.

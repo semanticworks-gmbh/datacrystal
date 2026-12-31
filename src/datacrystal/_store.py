@@ -1183,6 +1183,7 @@ class Store:
         # and unique checks above).
         if dangling_check_armed:
             self._check_dangling_deletes(deletes, ref_entries or [])
+        self._index.check_hashable(index_entries)
         self._index.check_unique(index_entries, deleted=set(self._deleted))
         # #106 / ADR-004 §4: reject a SortedIndex datetime field mixing naive +
         # aware values BEFORE the TID is allocated (gapless sequence, invariant 5)
@@ -1536,11 +1537,9 @@ class Store:
     def _p3_finalize(self, capture: _Capture) -> int:
         """P3 (owner): indexes and watermark reflect the now-durable batch."""
         capture.settled = True
+        self._last_tid = capture.tid
         self._release_in_flight()
-        self._index.apply(capture.index_entries)
-        self._index.apply_reverse(self._ref_entries_of(capture))  # #20 reverse-ref fold
-        self._index.apply_deletes([(oid, ti) for oid, ti, _ in capture.deletes])
-        self._index.remove_reverse([oid for oid, _, _ in capture.deletes])  # #20-B delete-fold
+        self._fold_into_indexes(capture)
         for oid, _, obj in capture.deletes:
             # The identity contract ends with the record: write-bar any live
             # instance (incl. twins hydrated after the delete was buffered),
@@ -1579,10 +1578,26 @@ class Store:
                     )
                 else:
                     self._fingerprints[rec.oid] = _crc(rec.payload)
-        self._last_tid = capture.tid
         if capture.delta is not None:
             self._deliver(capture.delta)
         return capture.tid
+
+    def _fold_into_indexes(self, capture: _Capture) -> None:
+        """Bring the built indexes up to the durable batch, or drop them all.
+
+        P1 refuses what cannot be indexed, so nothing should raise here. If it does, the commit
+        still stands: a half-folded index is dropped and built from the records (invariant 11).
+        """
+        try:
+            self._index.apply(capture.index_entries)
+            self._index.apply_reverse(self._ref_entries_of(capture))  # #20 reverse-ref fold
+            self._index.apply_deletes([(oid, ti) for oid, ti, _ in capture.deletes])
+            self._index.remove_reverse([oid for oid, _, _ in capture.deletes])  # #20-B delete-fold
+        except BaseException as exc:
+            self._index.forget()
+            if not isinstance(exc, Exception):
+                raise  # an interrupt
+            logger.warning("indexes_dropped", extra={"error": type(exc).__name__})
 
     def _deliver(self, delta: dict[str, Any]) -> None:
         """Hand the now-durable commit's delta to every attached consumer,

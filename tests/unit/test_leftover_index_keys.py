@@ -18,12 +18,13 @@ import datacrystal as dc
 
 @dc.entity
 class Assay:
-    """An assay whose lot is a number or a code, with a fee and the time it was made."""
+    """An assay whose lot is a number or a code, with a fee, a time and a weight."""
 
     number: Annotated[int, dc.Unique]
     lot: Annotated[int | str | None, dc.SortedIndex] = None
     fee: Annotated[Decimal | None, dc.Index] = None
     made: Annotated[datetime | None, dc.SortedIndex] = None
+    weight: Annotated[Decimal | None, dc.SortedIndex] = None
 
 
 A = dc.fields(Assay)
@@ -37,7 +38,7 @@ def _delete_all(store: dc.Store, assays: list[Assay]) -> None:
 
 @pytest.fixture
 def commit_assays(store: dc.Store) -> CommitAssays:
-    """Return a function that commits one assay per value of a field, numbered from 0."""
+    """Return a function that commits one assay per value of a field, numbered from 0, and sorts."""
 
     def commit(field_name: str, *values: object) -> list[Assay]:
         assays = [Assay(number) for number in range(len(values))]
@@ -45,6 +46,8 @@ def commit_assays(store: dc.Store) -> CommitAssays:
             setattr(assay, field_name, value)
             store.store(assay)
         store.commit()
+        for sorted_field in ("lot", "made", "weight"):  # its keys are in order from the first use on
+            store.query(Assay, order_by=sorted_field)
         return assays
 
     return commit
@@ -62,6 +65,24 @@ def test_range_of_codes_answers_once_the_last_number_was_changed(
     store.commit()
 
     assert store.count(A.lot >= "A") == 0
+
+
+def test_range_from_a_nan_weight_answers_once_the_last_weight_was_removed(
+    store: dc.Store, commit_assays: CommitAssays
+) -> None:
+    """A Decimal NaN raises InvalidOperation, not TypeError, when it is compared.
+
+    Given an assay whose weight was 1 and is None now
+    When the assays from a weight of Decimal NaN on are counted, on the store and on a snapshot
+    Then both count none
+    """
+    (assay,) = commit_assays("weight", Decimal(1))
+    assay.weight = None
+    store.commit()
+
+    with store.snapshot() as snapshot:
+        assert snapshot.count(A.weight >= Decimal("NaN")) == 0
+    assert store.count(A.weight >= Decimal("NaN")) == 0
 
 
 def test_range_of_codes_answers_once_the_last_number_was_deleted(

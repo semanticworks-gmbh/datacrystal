@@ -429,7 +429,10 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   This is a *third* deterministic planning rule, not an optimizer — `explain()` still shows exactly what answers from the index and what falls to a residual.
   On real data a range query drops from an O(extent) scan to a sorted slice (measured: a 6.2M-row "capacity ≥ 1 MW" went from ~20 s to ~85 ms). `datetime`/`date` are valid `dc.SortedIndex` key types (a timestamp field then answers range, `order_by`, **and** `==`/`.in_()` from the one index).
   Store timestamps **timezone-aware** (`datetime.now(timezone.utc)`); aware values order by their UTC instant, and `None` sorts last as usual.
-  Mixing naive and aware values on one temporal index raises `dc.MixedTemporalIndexError` at `commit()` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work. `Decimal` is a valid key type for `dc.Index`, `dc.Unique` and `dc.SortedIndex` too, and a `Decimal` field compares with `Decimal` and `int` literals (`==`, `>`, `>=`, `<`, `<=`, `.in_()`); equal values with different exponents (`1.5`, `1.50`) are one key.
+  Mixing naive and aware values on one temporal index raises `dc.MixedTemporalIndexError` at `commit()` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work.
+  Other types that have no order among each other, such as `int` and `str`, are stored: `==`, `count()` and every other read answer, and only a range or an `order_by` on the field raises `dc.MixedTemporalIndexError` while the mix lasts.
+  An indexed field refuses a value that cannot be a key (a dict, a tuple, a nested list, `Decimal("sNaN")`) with a `TypeError` at `commit()`, before the TID is allocated.
+  `Decimal` is a valid key type for `dc.Index`, `dc.Unique` and `dc.SortedIndex` too, and a `Decimal` field compares with `Decimal` and `int` literals (`==`, `>`, `>=`, `<`, `<=`, `.in_()`); equal values with different exponents (`1.5`, `1.50`) are one key.
   A **`float` literal** against a `Decimal` field raises `TypeError` naming the field when the condition is built (a float is inexact: `Decimal("0.1") != 0.1`). `Decimal("NaN")` is not orderable and is rejected in a `dc.SortedIndex` field at `commit()` (`ValueError`, before the TID is allocated).
 - A condition uses fields of **one entity class** — cross-entity joins are `[planned — v1, on Arrow mirrors]`.
 - `query()` and `get()` reflect **committed** state; uncommitted buffered changes are not visible to them. `count()` and `pluck()` read committed state even more strictly: they decode records instead of hydrating entities, so they never see in-memory mutations at all (and never pay entity-construction RAM — that is the point).
@@ -906,12 +909,13 @@ The library logs through the standard library under the logger `datacrystal`, on
 `import datacrystal` adds one `NullHandler` to `datacrystal` and nothing else: no level, formatter, handler or `basicConfig` on any other logger.
 Each record's message is a fixed snake_case event in the past tense and its data sits in `extra=` fields.
 No record carries an entity field value, a secret, an identifier or a path.
-The commit path (capture, backend write, flip and delivery) logs nothing, and a follower's read-your-writes pull after its own commit is not a resync event.
+The commit path (capture, backend write, flip and delivery) logs only `indexes_dropped`, and a follower's read-your-writes pull after its own commit is not a resync event.
 A warning class is for a caller's mistake and a record for an operational event, so no event is both; `ConsumerDetachedWarning` has no record.
 
 | Event | Logger | Level | Fields | Logged when |
 |---|---|---|---|---|
 | `index_cache_discarded` | `datacrystal._index_cache` | INFO | `reason` (`watermark_mismatch`), `cached_watermark`, `store_watermark` | `Store.open` finds an index cache stamped at another watermark than the store; the indexes rebuild on first use (ADR-005) |
+| `indexes_dropped` | `datacrystal._store` | WARNING | `error` (the exception's class name) | the built indexes could not take in a durable commit; they are dropped and rebuild on first use, and the commit succeeds |
 | `records_migrated` | `datacrystal._store` | INFO | `type_name`, `count` | `Store.migrate()` rewrote `count` records of `type_name`; once per type, none when nothing was stale |
 | `stale_lease_reclaimed` | `datacrystal._storage.lock` | WARNING | `reason` (`holder_process_gone`; `ttl_expired` for a holder on datacrystal up to 0.10.0) | `Store.open` took over a store whose last owner ended without closing it |
 | `fts_sidecar_rebuilt` | `datacrystal.fts` | INFO | `documents`, `watermark` | `FullTextIndex.bootstrap()` built the sidecar from a snapshot |
@@ -966,7 +970,7 @@ Everything derives from `dc.DataCrystalError`:
 | `NewerStoreError` | store written by a newer format version |
 | `CorruptRecordError` | a record failed its checksum — the file is damaged |
 | `QueryError` | malformed condition (two classes mixed, missing parentheses, …) |
-| `MixedTemporalIndexError` | a `datetime`/`date` `SortedIndex` field mixed naive and aware values — store timestamps timezone-aware |
+| `MixedTemporalIndexError` | a `SortedIndex` field mixes naive and aware `datetime`s (at `commit()`; store timestamps timezone-aware), or a range or `order_by` on it meets values without a common order, such as `int` and `str` |
 | `DeletedEntityError` | write/`store()` on a `store.delete()`d instance — it is detached; create a new entity |
 | `DanglingRefError` | a reference to a deleted (or never-existing) record was followed (see [Deleting](#deleting)) |
 

@@ -55,16 +55,16 @@ def _sorted_run(field: str, keys: Iterable[Any]) -> list[Any]:
     """Sort a sorted field's distinct non-None keys into its run (#106, ADR-004 §4).
 
     A naive-vs-aware datetime mix becomes a :class:`MixedTemporalIndexError`, not a bare
-    ``TypeError``. Used where the whole run is sorted at once: ``finalize_build``, cache ``load``.
+    ``TypeError``.
     """
     try:
         return sorted(keys)
     except TypeError as exc:
         raise MixedTemporalIndexError(
-            f"SortedIndex field {field!r} mixes timezone-naive and timezone-aware "
-            "datetimes — they are not mutually orderable; store every value with "
-            "the same convention (aware, e.g. datetime.now(timezone.utc), is "
-            "recommended)"
+            f"SortedIndex field {field!r} mixes values that are not mutually orderable, "
+            "such as numbers and strings, or timezone-naive and timezone-aware datetimes; "
+            "store every value with the same type and convention (for datetimes aware, e.g. "
+            "datetime.now(timezone.utc), is recommended)"
         ) from exc
     except _decimal.InvalidOperation as exc:
         raise ValueError(
@@ -145,7 +145,6 @@ class ClassIndexes:
     """All index structures for one entity class in one store."""
 
     __slots__ = (
-        "_building",
         "_dead_keys",
         "_last_values",
         "_needs_lv_rebuild",
@@ -173,12 +172,11 @@ class ClassIndexes:
         # range queries (>=/</between). A sorted field is also an eq field, so
         # point lookups answer from eq[field] unchanged.
         self.sorted_fields: frozenset[str] = frozenset(sorted_fields or ())
-        self.sorted_keys: dict[str, list[Any]] = {f: [] for f in (sorted_fields or ())}
+        # None: not in order, sorted_run() sorts at the next use. A bulk build starts like that (an
+        # insort per key would be O(K^2)), and a key of another type than the rest leads back to it.
+        self.sorted_keys: dict[str, list[Any] | None] = dict.fromkeys(self.sorted_fields)
         # Keys in sorted_keys[field] that no object holds any more, so eq[field] lacks them.
         self._dead_keys: dict[str, set[Any]] = {f: set() for f in (sorted_fields or ())}
-        # During the bulk lineage scan, insert() skips the per-key insort (which
-        # would be O(K^2) over K distinct keys) — finalize_build() sorts once.
-        self._building = False
         self._unique_fields = frozenset(unique_fields)
         self._last_values: dict[int, dict[str, Any]] = {}
         # A cache load() defers the O(corpus) _last_values reconstruction to the
@@ -189,22 +187,18 @@ class ClassIndexes:
         # that load() notices a default the code has replaced since.
         self.fills: dict[str, Any] = {}
 
-    def begin_bulk(self) -> None:
-        """Enter bulk-build mode: ``insert()`` defers each sorted field's insort
-        (it would be O(K^2) over the lineage) to a single sort in
-        :meth:`finalize_build`.
-        """
-        self._building = True
+    def sorted_run(self, field: str) -> list[Any]:
+        """Return the keys of a ``SortedIndex`` field in order, sorted afresh if need be.
 
-    def finalize_build(self) -> None:
-        """After a bulk build, derive each sorted field's sorted run from its eq
-        keys in one O(K log K) sort (incremental updates after this insort).
+        Only a range and an ``order_by`` need the order, so a mix that has none raises
+        :class:`MixedTemporalIndexError` here: a durable commit and every other read go through,
+        the commit that repairs the mix included.
         """
-        for field in self.sorted_fields:
-            self.sorted_keys[field] = _sorted_run(
-                field, (k for k in self.eq[field] if not is_unordered(k))
-            )
-        self._building = False
+        run = self.sorted_keys[field]
+        if run is None:
+            run = _sorted_run(field, (k for k in self.eq[field] if not is_unordered(k)))
+            self.sorted_keys[field] = run
+        return run
 
     def _rebuild_last_values(self) -> None:
         """Reconstruct the per-oid un-index memory from the already-loaded postings
@@ -275,10 +269,11 @@ class ClassIndexes:
         postings.discard(oid)
         if not postings:
             del self.eq[field][key]
-            if field in self.sorted_fields and not is_unordered(key):
+            run = self.sorted_keys.get(field)
+            if run is not None and not is_unordered(key):
                 dead = self._dead_keys[field]
                 dead.add(key)
-                if len(dead) > max(_MIN_DEAD_KEYS, len(self.sorted_keys[field]) // _DEAD_SHARE):
+                if len(dead) > max(_MIN_DEAD_KEYS, len(run) // _DEAD_SHARE):
                     self.drop_dead_keys(field)
 
     def drop_dead_keys(self, field: str) -> bool:
@@ -286,14 +281,15 @@ class ClassIndexes:
         dead = self._dead_keys[field]
         if not dead:
             return False
-        self.sorted_keys[field] = [key for key in self.sorted_keys[field] if key not in dead]
+        self.sorted_keys[field] = [key for key in self.sorted_run(field) if key not in dead]
         dead.clear()
         return True
 
     def any_sorted_key(self, field: str) -> object:
         """Return one key that an object holds in a ``SortedIndex`` field, or ``None``."""
-        dead = self._dead_keys[field]
-        return next((key for key in self.sorted_keys[field] if key not in dead), None)
+        run, dead = self.sorted_keys[field], self._dead_keys[field]
+        keys = self.eq[field] if run is None else run
+        return next((key for key in keys if key not in dead and not is_unordered(key)), None)
 
     def insert(self, oid: int, values: dict[str, Any]) -> None:
         if self._needs_lv_rebuild:  # first write after a cache load (#12)
@@ -348,28 +344,19 @@ class ClassIndexes:
 
     def _enter_sorted_run(self, field: str, value: SupportsRichComparison | None) -> None:
         # a new key on a sorted field enters the sorted run (None and NaN never do: a NaN
-        # compares False with every key, so one in the run would misplace the bisect);
-        # a bulk build defers the insort to finalize_build() (O(K^2) → one sort).
-        # A datetime field mixing naive and aware values is rejected before
-        # insort's comparison fails (#106 / ADR-004 §4).
-        if field not in self.sorted_fields or value is None or is_unordered(value) or self._building:
+        # compares False with every key, so one in the run would misplace the bisect)
+        run = self.sorted_keys.get(field)
+        if run is None or value is None or is_unordered(value):
             return
         dead = self._dead_keys[field]
         if value in dead:
             dead.remove(value)  # still in the run
             return
         try:
-            self._insort(field, value)
-        except (TypeError, MixedTemporalIndexError):
-            if not self.drop_dead_keys(field):
-                raise
-            self._insort(field, value)
-
-    def _insort(self, field: str, value: SupportsRichComparison) -> None:
-        run = self.sorted_keys[field]
-        if run:
-            _guard_temporal_comparable(field, value, run[0])
-        insort(run, value)
+            insort(run, value)
+        except TypeError:  # another type than a key that is there, perhaps one nobody holds any more
+            self.sorted_keys[field] = None
+            dead.clear()
 
     def remove(self, oid: int) -> None:
         """Un-index a committed delete (ADR-003) from the index's own
@@ -443,10 +430,6 @@ class ClassIndexes:
                 col[key] = BitMap64.deserialize(bm_bytes)
         for field, items in blob["unique"]:
             ci.unique[field] = dict(items)
-        for field in ci.sorted_fields:
-            ci.sorted_keys[field] = _sorted_run(
-                field, (k for k in ci.eq[field] if not is_unordered(k))
-            )
         # Defer the O(corpus) _last_values reconstruction to the first write (#12
         # Design A): a read-only reopen never pays it; the first insert()/remove()
         # rebuilds it from these postings + the unique map.
@@ -545,7 +528,6 @@ def build_class_indexes(
     list_fields = [s.name for s in specs if s.multivalued]
     sorted_fields = [s.name for s in specs if s.sorted]
     ci = ClassIndexes(eq_fields, list(unique), list_fields, sorted_fields)
-    ci.begin_bulk()  # defer the sorted-run insort to one sort at the end
     for cid, persisted in lineage:
         if not maintained:
             for rec in scan_type(cid):
@@ -565,7 +547,6 @@ def build_class_indexes(
             entry = {name: values[pos] for name, pos in position.items()}
             entry.update(fill)
             ci.insert(rec.oid, entry)
-    ci.finalize_build()  # one O(K log K) sort of each sorted run
     return ci
 
 
@@ -681,6 +662,25 @@ class IndexManager:
                     )
                 seen[key] = oid
 
+    def check_hashable(self, entries: list[tuple[int, TypeInfo, dict[str, Any]]]) -> None:
+        """P1 validation: an indexed field holds only what can be a key again after a reload.
+
+        A value that cannot would make every later build of the class's index raise, and with it
+        each query and, if the class has a ``Unique`` field, each commit, the repairing one too.
+        """
+        for _oid, ti, values in entries:
+            multivalued = {s.name for s in ti.specs if s.multivalued}
+            for field, value in values.items():
+                try:
+                    keys = value if field in multivalued and value is not None else (value,)
+                    for key in keys:
+                        hash(list(key) if isinstance(key, tuple) else key)  # a tuple loads as a list
+                except TypeError as exc:
+                    raise TypeError(
+                        f"{ti.cls.__name__}.{field} is an indexed field and cannot hold "
+                        f"{value!r}: an index key has to be a hashable scalar"
+                    ) from exc
+
     def check_sorted_temporal(
         self, entries: list[tuple[int, TypeInfo, dict[str, Any]]]
     ) -> None:
@@ -689,7 +689,7 @@ class IndexManager:
         Raising before the TID is allocated keeps the sequence gapless (invariant 5) and never
         half-mutates the live index.
         It checks the batch against itself and against built indexes, without forcing a build;
-        an unbuilt index carries the same guard in ``finalize_build``.
+        an unbuilt index carries the same guard in ``sorted_run``.
         """
         first: dict[tuple[type, str], Any] = {}  # one already-seen key per field
         for _oid, ti, values in entries:
@@ -714,8 +714,16 @@ class IndexManager:
                     _guard_temporal_comparable(
                         f"{ti.cls.__name__}.{field}", value, existing
                     )
-                else:
-                    first[key] = value
+                first[key] = value
+
+    def forget(self) -> None:
+        """Drop every index, cached ones included: the next use builds it from the records."""
+        self._by_cls.clear()
+        self._cache_blobs = None
+        self._reverse = None
+        self._reverse_refs = {}
+        self._reverse_blob = None
+        self._reverse_refs_dirty = False
 
     def _invalidate_stale_blob(self, ti: TypeInfo) -> None:
         """Drop the boot-loaded cache blob for a class whose records changed before its build (#71).
@@ -871,11 +879,11 @@ def _range_slice(
     if value is None or is_unordered(value):
         return acc
     try:
-        keys = _keys_in_range(ci.sorted_keys[field], op, value)
-    except TypeError:
+        keys = _keys_in_range(ci.sorted_run(field), op, value)
+    except (TypeError, _decimal.InvalidOperation):  # a Decimal NaN bound compares with no key
         if not ci.drop_dead_keys(field):
             raise  # a key that an object holds has another type
-        keys = _keys_in_range(ci.sorted_keys[field], op, value)
+        keys = _keys_in_range(ci.sorted_run(field), op, value)
     postings = ci.eq[field]
     for key in keys:
         holders = postings.get(key)
@@ -1108,7 +1116,7 @@ def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
     """
     postings = ci.eq[field]
     if field in ci.sorted_fields:
-        keys = list(ci.sorted_keys[field])
+        keys = list(ci.sorted_run(field))
         if descending:
             keys.reverse()
     else:
@@ -1134,8 +1142,8 @@ def windowed_index_order(ci: ClassIndexes, matched: BitMap64, field: str,
     stop = offset + limit
     postings = ci.eq[field]
     if field in ci.sorted_fields:
-        keys: Iterator[Any] = (reversed(ci.sorted_keys[field]) if descending
-                               else iter(ci.sorted_keys[field]))
+        keys: Iterator[Any] = (reversed(ci.sorted_run(field)) if descending
+                               else iter(ci.sorted_run(field)))
     else:
         keys = iter(sorted((k for k in postings if not is_unordered(k)), reverse=descending))
     out: list[int] = []

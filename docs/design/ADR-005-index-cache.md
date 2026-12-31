@@ -138,3 +138,8 @@ An index holds a default of the code for every record that lacks the field, so a
 The cache therefore records the filled values of each class, and a load compares them with what the code fills now.
 Values are compared, not code, so a changed `default_factory` is found as well.
 **Cost:** a factory that gives another value on each call never matches, so its class rebuilds at every open.
+
+## Amendment (2026-12-31): an index that cannot take in a commit is dropped
+
+P1 refuses the values an index cannot hold as a key.
+If the fold in P3 raises all the same, every built index and every cached blob is dropped, never just left half folded: the next use builds from the records, and no wrong index reaches the cache.
