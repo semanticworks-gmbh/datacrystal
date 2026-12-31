@@ -47,6 +47,8 @@ tier for query), not a bug to fix.
   HTTP to a small writer service. The channel is `store.submit()` with a longer wire: D's
   command-shaped contract extends across processes naturally.
 
+Measured on 2026-12-30, with the alternatives and the open decision: [SPIKE-scale-out.md](SPIKE-scale-out.md).
+
 ## Tier 2 — multiple nodes
 
 Ship data out, funnel writes back. Columnar mirrors are **real** (`datacrystal[arrow]`,
