@@ -83,6 +83,7 @@ from datacrystal._indexes import (
     IndexManager,
     QueryPlan,
     explain_plan,
+    harvest_ref_oids,
     plan,
     readable_bitmap,
     windowed_index_order,
@@ -124,6 +125,7 @@ from datacrystal._state import STATE_CLEAN, STATE_DELETED, STATE_DIRTY, STATE_NE
 from datacrystal._storage.protocol import (
     CommitBatch,
     StorageBackend,
+    StorageReadView,
     StoredBlob,
     StoredRecord,
     StreamedBlob,
@@ -155,6 +157,25 @@ class _Birth(NamedTuple):
 
     owner: int
     container_oid: int | None  # the persisted container it inherits from, None for R6 defaults
+
+
+class _InFlight:
+    """An async commit between P1 and P3, while the loop runs other tasks."""
+
+    __slots__ = ("applied", "at_turn_end", "capture", "view")
+
+    def __init__(self, capture: _Capture, applied: Future[None],
+                 at_turn_end: Callable[[Callable[[], object]], object]) -> None:
+        self.capture = capture
+        self.applied = applied
+        self.at_turn_end = at_turn_end  # the loop's call_soon
+        self.view: StorageReadView | None = None  # the state before the commit, while a task reads
+
+    def unpin(self) -> None:
+        """Close the pinned view; the next read pins again."""
+        view, self.view = self.view, None
+        if view is not None:
+            view.close()
 
 
 type _IndexEntries = list[tuple[int, TypeInfo, dict[str, Any]]]
@@ -210,12 +231,13 @@ class _Capture:
         "flipped",
         "index_entries",
         "ref_entries",
+        "settled",
         "tid",
     )
 
     def __init__(self, tid: int, batch: CommitBatch,
                  index_entries: _IndexEntries,
-                 ref_entries: _RefEntries,
+                 ref_entries: _RefEntries | None,
                  flipped: list[tuple[int, Any, int]],
                  delta: dict[str, Any] | None,
                  deletes: list[tuple[int, TypeInfo, Any | None]],
@@ -224,7 +246,7 @@ class _Capture:
         self.tid = tid
         self.batch = batch
         self.index_entries = index_entries
-        self.ref_entries = ref_entries  # (referrer oid, {target oids}) — #20
+        self.ref_entries = ref_entries  # #20; None: the reverse index was not built at P1
         self.flipped = flipped  # (oid, obj, state before the P1 flip)
         self.delta = delta  # COMMIT-DELTA-v2 map; built only when consumers watch
         self.deletes = deletes  # (oid, ti, live instance or None) — ADR-003
@@ -232,6 +254,7 @@ class _Capture:
         # source to a readable BlobHandle in P3, AFTER durability (ADR-007 §4).
         self.blob_swaps = blob_swaps
         self.births = births  # the write gate's baselines, needed again if P2 fails
+        self.settled = False  # P3 or the rollback ran; a read may do that before the commit does
 
 
 class _CommitAttempt:
@@ -304,6 +327,7 @@ class Store:
         self._closed = False
         if lock is not None:
             lock.on_fork = self._leave_to_the_parent
+        self._in_flight: _InFlight | None = None  # the async commit whose P2 runs right now
         self._superseded = False  # another writer committed: final, even once discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
@@ -456,7 +480,7 @@ class Store:
         )
         cache_blobs = cached["classes"] if cached is not None else None
         reverse_blob = cached["reverse"] if cached is not None else None
-        self._index = IndexManager(backend, self._lineage_for,
+        self._index = IndexManager(self._scan_committed, self._lineage_for,
                                    self._persisted_fields.keys, cache_blobs,
                                    reverse_blob)
 
@@ -517,6 +541,7 @@ class Store:
         A discarded NEW entity is untracked again (no OID): ``store()`` it to write it.
         """
         self._enter()
+        self._settle_in_flight()
         first_unallocated_tid = self._alloc.tid_watermark
         for oid, new_entity in [*self._new.items(), *self._cancelled_new.items()]:
             detach(new_entity)
@@ -727,6 +752,7 @@ class Store:
                 )
         if self._io is not None:
             self._io.shutdown(wait=True)
+        self._release_in_flight()
         # Persist the built indexes to the sidecar (ADR-005 / #12) so the next
         # open loads them instead of rebuilding — outside any txn, stamped with
         # the committed watermark; a no-op if nothing was indexed this session.
@@ -970,7 +996,7 @@ class Store:
         oid = ci.unique[field].get(value)
         if oid is None:
             return None
-        rec = self._backend.load_many([oid]).get(oid)
+        rec = self._committed().load_many([oid]).get(oid)
         return hashlib.sha256(rec.payload).hexdigest() if rec is not None else None
 
     def _find_by_key(self, ti: TypeInfo, field: str, value: object) -> object | None:
@@ -1018,6 +1044,7 @@ class Store:
         ``DanglingRefError`` (strict deletes).
         """
         self._enter()
+        self._settle_in_flight()
         if self._contribute_fn is not None:  # a follower: fan in to the coordinator
             return self._contribute()
         capture = self._p1_capture()
@@ -1052,7 +1079,7 @@ class Store:
         for oid, obj in self._dirty.items():
             if oid in self._new:
                 continue
-            rec = self._backend.load_many([oid]).get(oid)
+            rec = self._committed().load_many([oid]).get(oid)
             base = hashlib.sha256(rec.payload).hexdigest() if rec is not None else None
             items.append((obj, base))
         if not items:
@@ -1124,7 +1151,7 @@ class Store:
         self,
         pending: dict[int, Any],
         deletes: list[tuple[int, TypeInfo, Any | None]],
-    ) -> tuple[_IndexEntries, _RefEntries, dict[int, StoredRecord]]:
+    ) -> tuple[_IndexEntries, _RefEntries | None, dict[int, StoredRecord]]:
         """Run every P1 check that must reject before the TID exists; return what P2 and P3 reuse.
 
         Unique, sorted-temporal, dangling-delete and write-gate failures all raise here, so a
@@ -1149,16 +1176,16 @@ class Store:
             self._index.ensure_reverse()
         # #20: harvest outgoing refs for the reverse index — only when it is
         # already built (spec §5: an unwatched store pays nothing for it).
-        ref_entries: _RefEntries = (
+        ref_entries: _RefEntries | None = (
             [(oid, self._harvest_live_refs(obj)) for oid, obj in pending.items()]
-            if self._index.reverse_built else []
+            if self._index.reverse_built else None
         )
         # #110: name any surviving record still pointing at a just-deleted OID,
         # BEFORE the TID is allocated (a strict raise must leave the sequence
         # gapless, invariant 5; validation precedes allocation, same as encoding
         # and unique checks above).
         if dangling_check_armed:
-            self._check_dangling_deletes(deletes, ref_entries)
+            self._check_dangling_deletes(deletes, ref_entries or [])
         self._index.check_unique(index_entries, deleted=set(self._deleted))
         # #106 / ADR-004 §4: reject a SortedIndex datetime field mixing naive +
         # aware values BEFORE the TID is allocated (gapless sequence, invariant 5)
@@ -1248,7 +1275,7 @@ class Store:
         missing = [oid for oid in want if oid not in gate_records]
         prior_records = dict(gate_records)
         if missing:
-            prior_records.update(self._backend.load_many(missing))
+            prior_records.update(self._committed().load_many(missing))
         for oid in persisted_oids:
             rec = prior_records.get(oid)
             if rec is None:
@@ -1372,7 +1399,7 @@ class Store:
         containers = {birth.container_oid for birth in self._births.values()
                       if birth.container_oid is not None}
         persisted_oids += containers.difference(persisted_oids, self._new)
-        records = self._backend.load_many(persisted_oids) if persisted_oids else {}
+        records = self._committed().load_many(persisted_oids) if persisted_oids else {}
         labels = {oid: self._prior_labels(rec) for oid, rec in records.items()}
         for oid, obj, ti in prot_pending:
             prior = labels.get(oid)
@@ -1417,6 +1444,53 @@ class Store:
             applied.set_result(None)
         return applied
 
+    def _start_async_p2(self, capture: _Capture,
+                        at_turn_end: Callable[[Callable[[], object]], object]) -> Future[None]:
+        """P2 for a commit that lets the loop go on; reads keep the state before it meanwhile."""
+        applied = self._start_p2(capture.batch)
+        self._in_flight = _InFlight(capture, applied, at_turn_end)
+        return applied
+
+    def _committed(self) -> StorageBackend | StorageReadView:
+        """Return where to read records from: the state the indexes and ``last_tid`` reflect.
+
+        While an async P2 runs, the backend's own connection sees its uncommitted rows (ADR-002),
+        so reads take the view that :meth:`_guard` pinned.
+        """
+        if self._in_flight is not None and self._in_flight.view is not None:
+            return self._in_flight.view
+        return self._backend
+
+    def _scan_committed(self, cid: int) -> Iterator[StoredRecord]:
+        return self._committed().scan_type(cid)
+
+    def _pin_before_in_flight(self, flight: _InFlight) -> None:
+        """Pin the state before the running commit, or finish that commit if it is durable.
+
+        Pinned at the first read, not at P1, so a commit nobody reads beside pays nothing, and
+        only for this turn of the loop: a view held at every COMMIT would keep SQLite from ever
+        resetting its WAL. A durable commit only waits for its P3; without that the indexes
+        would name records that are gone.
+        """
+        view = self._backend.read_view()
+        if int(view.boot().meta.get("next_tid", TID_BASE)) == flight.capture.tid:
+            flight.view = view
+            flight.at_turn_end(flight.unpin)
+            return
+        view.close()
+        self._settle_in_flight()
+
+    def _settle_in_flight(self) -> None:
+        """Wait for a running async P2 and finish that commit; its own task then only returns."""
+        flight = self._in_flight
+        if flight is not None:
+            self._settle_p2(flight.capture, _outcome_of(flight.applied))
+
+    def _release_in_flight(self) -> None:
+        flight, self._in_flight = self._in_flight, None
+        if flight is not None:
+            flight.unpin()
+
     def _settle_p2(self, capture: _Capture, failure: BaseException | None) -> None:
         """Bring the engine in line with a P2 the commit could not simply return from.
 
@@ -1424,6 +1498,8 @@ class Store:
         that became durable is finalized: rolling it back would reuse its TID and the backend
         would refuse the retry as another writer's.
         """
+        if capture.settled:  # a read or a sync commit on the loop finished it already
+            return
         if failure is None:
             self._p3_finalize(capture)
             return
@@ -1436,6 +1512,8 @@ class Store:
         A failed P2 was never durable. An entity that a racing write already re-buffered is left as
         that write made it.
         """
+        capture.settled = True
+        self._release_in_flight()
         self._alloc._next_tid = capture.tid  # gapless TID reuse, invariant 5
         for oid, obj, prior in capture.flipped:
             if prior == STATE_NEW:
@@ -1449,10 +1527,21 @@ class Store:
         for oid, ti, obj in capture.deletes:  # the deletions stay buffered too
             self._deleted[oid] = (ti, obj)
 
+    def _ref_entries_of(self, capture: _Capture) -> _RefEntries:
+        """Return the batch's refs, harvested now if a read built the reverse index after P1."""
+        if capture.ref_entries is not None:
+            return capture.ref_entries
+        if not self._index.reverse_built:
+            return []
+        return [(rec.oid, harvest_ref_oids(decode_payload(rec.payload)))
+                for rec in capture.batch.records]
+
     def _p3_finalize(self, capture: _Capture) -> int:
         """P3 (owner): indexes and watermark reflect the now-durable batch."""
+        capture.settled = True
+        self._release_in_flight()
         self._index.apply(capture.index_entries)
-        self._index.apply_reverse(capture.ref_entries)  # #20 reverse-ref fold
+        self._index.apply_reverse(self._ref_entries_of(capture))  # #20 reverse-ref fold
         self._index.apply_deletes([(oid, ti) for oid, ti, _ in capture.deletes])
         self._index.remove_reverse([oid for oid, _, _ in capture.deletes])  # #20-B delete-fold
         for oid, _, obj in capture.deletes:
@@ -1593,7 +1682,7 @@ class Store:
             else:
                 unresolved.append(oid)
         if unresolved:
-            for oid, rec in self._backend.load_many(unresolved).items():
+            for oid, rec in self._committed().load_many(unresolved).items():
                 name = self._typename_by_cid.get(rec.cid)
                 if name is not None:
                     out[oid] = name
@@ -1872,7 +1961,7 @@ class Store:
         items: list[Any] = list(refs)  # a class without kwargs falls through
         wanted = _wanted_oids(items)
         missing = [oid for oid in wanted if self._registry.get(oid) is None]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         return [self._deref_item(item, cache) for item in items]
 
     def _deref_item(self, item: object, cache: dict[int, StoredRecord]) -> object:
@@ -1906,7 +1995,7 @@ class Store:
             oid for oid in oids
             if oid is not None and self._registry.get(oid) is None
         ]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         if ti.protected:
             # get()'s twin for a bulk key lookup (ADR-008 W3-3): a denied row
             # is a None slot, exactly like a missing key (R12) — the list
@@ -1939,7 +2028,7 @@ class Store:
         """
         oids = list(oids)
         missing = [o for o in oids if self._registry.get(o) is None]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         return [self._load_oid(o, cache) for o in oids]
 
     def _get_by_key_unchecked[T](self, cls: type[T], field: str, value: object) -> T | None:
@@ -2046,7 +2135,7 @@ class Store:
         if is_root(p):
             return self._get_many_unchecked(oids)
         survivors, to_load = self._readable_registered(oids, p)
-        cache = self._backend.load_many(to_load) if to_load else {}
+        cache = self._committed().load_many(to_load) if to_load else {}
         survivors += self._readable_unregistered(to_load, cache, p)
         survivors.sort()  # deterministic ascending-OID order
         return [self._load_oid(o, cache) for o in survivors]
@@ -2098,7 +2187,7 @@ class Store:
         for typename in list(self._cids_by_typename):
             ti = TYPES_BY_NAME.get(typename)
             for cid in list(self._cids_by_typename.get(typename, ())):
-                for rec in self._backend.scan_type(cid):
+                for rec in self._committed().scan_type(cid):
                     try:
                         if ti is None:
                             raise SchemaMismatchError(
@@ -2136,7 +2225,7 @@ class Store:
             stale = [c for c in lineage if c != current]
             if not stale:
                 continue
-            oids = [rec.oid for c in stale for rec in self._backend.scan_type(c)]
+            oids = [rec.oid for c in stale for rec in self._committed().scan_type(c)]
             migrated_before = migrated
             for start in range(0, len(oids), batch):
                 # write plumbing (ADR-008 W3-3 bypass): migrate must see and
@@ -2322,7 +2411,7 @@ class Store:
         """
         for start in range(0, len(oids), _RAW_CHUNK):
             chunk = oids[start:start + _RAW_CHUNK]
-            records = self._backend.load_many(chunk)
+            records = self._committed().load_many(chunk)
             for oid in chunk:
                 rec = records.get(oid)
                 if rec is None:
@@ -2350,6 +2439,8 @@ class Store:
             raise StoreClosedError(_CLOSED)
         if threading.get_ident() != self._owner:
             raise WrongThreadError(_THREAD_RECIPE)
+        if self._in_flight is not None and self._in_flight.view is None:
+            self._pin_before_in_flight(self._in_flight)
 
     def _enter(self) -> None:
         """Public API boundary: guard, then piggyback the work the owner
@@ -2635,7 +2726,7 @@ class Store:
             if labels is not None and can_read_row(p, *labels):
                 return
         else:
-            rec = self._backend.load_many([owner_oid]).get(owner_oid)
+            rec = self._committed().load_many([owner_oid]).get(owner_oid)
             if rec is not None:
                 owner, groups, read_floor, _wf = self._prior_labels(rec)
                 if can_read_row(p, owner, groups, read_floor):
@@ -2652,7 +2743,7 @@ class Store:
         bytes (the backend has already CRC-checked them).
         """
         self._guard()
-        stored = self._backend.load_blob(blob_oid)
+        stored = self._committed().load_blob(blob_oid)
         if stored is None:
             raise DanglingRefError(
                 f"no blob for oid {blob_oid} in the store — deleted (v0.x "
@@ -2803,7 +2894,7 @@ class Store:
                 return checked
         rec = cache.get(oid) if cache else None
         if rec is None:
-            rec = self._backend.load_many([oid]).get(oid)
+            rec = self._committed().load_many([oid]).get(oid)
         if rec is None:
             raise DanglingRefError(
                 f"no record for oid {oid} in the store — deleted "
@@ -2890,7 +2981,7 @@ class Store:
                 return existing
             rec = cache.get(child_oid) if cache else None
             if rec is None:
-                rec = self._backend.load_many([child_oid]).get(child_oid)
+                rec = self._committed().load_many([child_oid]).get(child_oid)
             if rec is None:
                 raise DanglingRefError(
                     f"no record for oid {child_oid} in the store — deleted "

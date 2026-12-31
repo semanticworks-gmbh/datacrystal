@@ -26,7 +26,7 @@ from datacrystal._errors import (
 )
 from datacrystal._permissions import PERM_LEGACY_FILLS, VIEWER, WORLD, is_root
 from datacrystal._records import RefToken, decode_payload, encode_scalar_tree
-from datacrystal._storage.protocol import StorageBackend, StoredRecord
+from datacrystal._storage.protocol import StoredRecord
 
 if TYPE_CHECKING:
     from _typeshed import SupportsRichComparison
@@ -536,12 +536,12 @@ class IndexManager:
     global reverse-reference index, #20).
     """
 
-    def __init__(self, backend: StorageBackend,
+    def __init__(self, scan_type: Callable[[int], Iterable[StoredRecord]],
                  lineage_for: Callable[[TypeInfo], list[tuple[int, list[str]]]],
                  all_cids: Callable[[], Iterable[int]],
                  cache_blobs: dict[str, Any] | None = None,
                  reverse_blob: dict[str, Any] | None = None) -> None:
-        self._backend = backend
+        self._scan_type = scan_type
         self._lineage_for = lineage_for
         self._all_cids = all_cids
         self._by_cls: dict[type, ClassIndexes] = {}
@@ -576,7 +576,7 @@ class IndexManager:
                     # None if the markers or the filled defaults changed
                     ci = ClassIndexes.load(blob, ti, lineage)
             if ci is None:
-                ci = build_class_indexes(ti, lineage, self._backend.scan_type)
+                ci = build_class_indexes(ti, lineage, self._scan_type)
             self._by_cls[ti.cls] = ci
         return ci
 
@@ -720,7 +720,7 @@ class IndexManager:
         rev: dict[int, BitMap64] = {}
         refs: dict[int, BitMap64] = {}
         for cid in self._all_cids():
-            for rec in self._backend.scan_type(cid):
+            for rec in self._scan_type(cid):
                 targets = harvest_ref_oids(decode_payload(rec.payload))
                 if targets:
                     refs[rec.oid] = BitMap64(targets)

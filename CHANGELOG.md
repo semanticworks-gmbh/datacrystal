@@ -38,6 +38,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- A read beside a running async commit answers from the last finished commit, on every surface.
+  Before, `pluck`, a residual `count` and the first index build of a class could see rows that were not committed, and `query`, `get`, `get_many`, `query_iter` and `Lazy.get()` could raise for an entity the commit was deleting.
+  An index or `incoming()` first built in that moment kept the rows of a commit that then failed, or missed those of one that succeeded, until the store was reopened.
+- A synchronous `commit()` or `discard()` on a store whose async commit is still running waits for that commit first.
+  Before, `last_tid` could go back by one, and a `discard()` could end the running SQLite transaction half way.
 - A changed default, or `default_factory`, of an indexed field that old records lack is noticed at the next open.
   Before, `index.cache` kept answering with the default of the earlier code: a query found objects under a value no loaded object had.
   A factory that gives another value on each call, such as `datetime.now`, makes its class rebuild at every open.

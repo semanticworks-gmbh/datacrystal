@@ -523,6 +523,9 @@ store.close()
 - `await store.commit()` captures **before its first await**, then applies off-loop while the loop keeps serving.
   A task that mutates an entity while a commit is in flight is safe by contract: the write re-dirties the entity and lands in the *next* commit.
   Concurrent `commit()` calls serialize on an internal lock.
+- A read while a commit is in flight answers from the last finished commit, never from rows still being written; once the write is durable, the next read finishes the commit first.
+  Live instances show their buffered edits as always.
+  The first such read in a turn of the loop opens a storage view, about 0.1 ms on SQLite.
 - The asyncio doctrine, documented from day one (ADR-001): **a critical section is the code between awaits.**
   Mutate-and-commit with no `await` in between, or wrap the scope in `transaction()`.
   An exception inside `transaction()` commits nothing; the in-memory mutations stay buffered (live objects have no rollback) — handle the exception and decide: fix and commit, or close to discard.

@@ -90,6 +90,12 @@ hatch, not a session rewrite.
   `discard()` re-reads the TID sequence, which would let a stale writer pass the comparison, so it applies the same rule: if the store holds a TID this `Store` never allocated, another writer committed and every later commit is refused.
 - **Interrupted P2**: Ctrl-C or a cancelled task ends the owner's wait, not the apply on the IO thread.
   The commit waits for the outcome through any number of interrupts, finalizes a durable batch or rolls a failed one back, and then raises the interrupt: rolling a durable batch back would reuse its TID, and the fence would refuse every retry.
+- **Reads beside an async P2**: Until P3, the indexes and `last_tid` describe the state before the commit, so a read has to see the records of that state too.
+  The owner's connection does not give it that: during the write it sees the uncommitted rows, and after it the rows of a commit the indexes do not know yet.
+  The first read in a turn of the loop therefore pins a storage read view ([ADR-002](ADR-002-storage-read-views.md)) and every read of that turn uses it; a commit that nobody reads beside pays nothing.
+  If the view already shows the commit, only P3 is missing: the read runs it first, delta delivery included, and the awaiting `commit()` then just returns its TID.
+  The view is closed at the end of the turn, because one held at every COMMIT keeps SQLite from resetting its WAL, which then grows without bound.
+  A synchronous `commit()` or `discard()` on the same store first waits for the async commit it overtakes and finishes it.
 - **Submit pump**: The owner runs pending `submit` closures whenever it next calls into the store, or explicitly via `run_pending`; under `aopen()` the loop is woken instead.
   The pump piggybacks on owner API calls that may sit inside an `acting_as` scope, so queued work always runs as the ambient principal and never inherits a scoped identity (epic #168 W1); a closure that should act as someone opens its own `acting_as`.
 - **Lock file**: The directory lock is a port of EclipseStore's `StorageLockFileManager` idea: `uvicorn --workers 4` silently corrupting a store is the most foreseeable user error, and docs alone do not prevent it.

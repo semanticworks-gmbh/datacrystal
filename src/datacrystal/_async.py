@@ -176,7 +176,8 @@ class AsyncStore:
         if capture is None:
             return None
         # P2 blocks the loop only in the inline fallback (a non-serialized sqlite3 build)
-        applied = asyncio.wrap_future(store._start_p2(capture.batch), loop=self._loop)
+        applied = asyncio.wrap_future(
+            store._start_async_p2(capture, self._loop.call_soon), loop=self._loop)
         try:
             await asyncio.wait({applied})  # unlike awaiting the future, cancelling this keeps P2
             applied.result()
@@ -184,7 +185,8 @@ class AsyncStore:
             await _wait_until_done(applied)
             store._settle_p2(capture, applied.exception())
             raise
-        return store._p3_finalize(capture)  # ADR-001: async commit drives the sync engine's three phases
+        store._settle_p2(capture, None)  # ADR-001: async commit drives the sync engine's three phases
+        return capture.tid
 
     def transaction(self) -> _Transaction:
         """``async with store.transaction():`` — serialize this scope against
