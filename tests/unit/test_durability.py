@@ -47,6 +47,28 @@ def test_every_policy_runs_the_journal_in_wal_mode(tmp_path: Path, policy: str) 
     assert journal_mode == "wal"
 
 
+def test_interval_empties_the_drive_cache_at_every_checkpoint(tmp_path: Path) -> None:
+    """Given a SQLite backend under "interval", which syncs at WAL checkpoints only
+    When its checkpoint_fullfsync pragma is read
+    Then it is on: with a plain fsync a macOS drive may reorder a checkpoint and tear the file
+    """
+    with closing(SqliteBackend(tmp_path / "t.sqlite", durability="interval")) as backend:
+        (checkpoint_fullfsync,) = backend._conn.execute("PRAGMA checkpoint_fullfsync").fetchone()
+    assert checkpoint_fullfsync == 1
+
+
+def test_read_view_empties_the_drive_cache_at_its_checkpoint(tmp_path: Path) -> None:
+    """Given a read view, which checkpoints the WAL when it is closed after its backend
+    When its checkpoint_fullfsync pragma is read
+    Then it is on, as on the connection of the backend
+    """
+    with closing(SqliteBackend(tmp_path / "t.sqlite")) as backend:
+        backend.boot()
+        with closing(backend.read_view()) as view:
+            (checkpoint_fullfsync,) = view._conn.execute("PRAGMA checkpoint_fullfsync").fetchone()
+    assert checkpoint_fullfsync == 1
+
+
 def test_unknown_policy_is_rejected(tmp_path: Path) -> None:
     """Given the retired policy name "full"
     When a SQLite backend is opened with it

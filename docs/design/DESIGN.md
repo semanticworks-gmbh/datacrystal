@@ -128,4 +128,7 @@ That is enforcement, not elevation: bootstrap never derives a root handle for th
 ## Durability policy of the SQLite backend
 
 `durability="commit"` is `synchronous=FULL` plus `fullfsync=ON` on macOS, whose `F_FULLFSYNC` floor of about 4 ms was measured in the feasibility study; honesty over speed.
+`durability="interval"` is `synchronous=NORMAL` plus `checkpoint_fullfsync=ON`, on read views too, because a view closed after its store runs the last checkpoint.
+A checkpoint tears the file if its pages land before the WAL they come from, and `man 2 fsync` on macOS says the drive may write in any order.
+In a simulation of 2026-12-31 (60 commits, a checkpoint every 40 WAL pages, F_FULLFSYNC as the only sync that keeps an order) about a quarter of the power-loss states were damaged without the pragma and none of 1,502 with it.
 `durability="never"` is for benchmarks and scratch stores only; an OS crash or power loss can corrupt the file.

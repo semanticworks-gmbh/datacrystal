@@ -49,7 +49,7 @@ store.close()                                  # or: with dc.Store.open(...) as 
   The cache is **never authoritative** (invariant 11): any watermark or index-marker mismatch, or a stale/corrupt/newer sidecar, silently rebuilds from the records — it can never return a wrong answer (SIGKILL-tested).
   Pass `cache_index=False` for a scratch store, or one you never reopen.
   Entity fields, a multivalued one such as `_dc_groups` included, keep their append order after a reopen over the cache; only the index's internal last-values list is rebuilt in postings-key order, which no read exposes.
-- `durability` is a triad. `"commit"` fsyncs every commit (plus `F_FULLFSYNC` on macOS — honest, so a commit costs ~4 ms there); an acked commit survives even power loss. `"interval"` (default) group-commits: fsync happens at WAL checkpoints, so a **process** crash (kill -9) loses nothing, while an OS crash or power loss may lose the last commits — but never corrupts the file. `"never"` skips fsync entirely: benchmarks and scratch stores only, an OS crash can corrupt it.
+- `durability` is a triad. `"commit"` fsyncs every commit (plus `F_FULLFSYNC` on macOS — honest, so a commit costs ~4 ms there); an acked commit survives even power loss. `"interval"` (default) group-commits: fsync happens at WAL checkpoints (with `F_FULLFSYNC` on macOS), so a **process** crash (kill -9) loses nothing, while an OS crash or power loss may lose the commits since the last checkpoint — but never corrupts the file. `"never"` skips fsync entirely: benchmarks and scratch stores only, an OS crash can corrupt it.
 - `close()` **discards uncommitted changes** — commit first.
   Closing releases the lock and the in-memory graph.
 - `debug=True` arms the **fingerprint safety net**: every commit re-encodes the live CLEAN entities and, for any that changed without the dirty tracking noticing (e.g. an `object.__setattr__` bypass, or in-place mutation of a `bytearray`), emits an `UntrackedMutationWarning` **and commits the change anyway** — detection plus rescue.
@@ -793,12 +793,15 @@ Isolation comes from the single-writer contract plus WAL read views, not from co
 Durability is the `durability=` triad chosen at `Store.open`, each with an explicit loss window (the full account is in [Durability and crash safety](#durability-and-crash-safety) and [Open a store](#open-a-store)):
 
 - **`"commit"`** — `synchronous=FULL` (plus `F_FULLFSYNC` on macOS): every acked commit is fsync- durable, surviving even OS crash / power loss (cost: ~4 ms/commit on macOS, honestly).
-- **`"interval"`** (default) — `synchronous=NORMAL`, WAL group-commit: a **process** crash (`kill -9`) loses nothing; an OS crash or power loss may trim the last few commits, but the file is never corrupted.
+- **`"interval"`** (default) — `synchronous=NORMAL`, WAL group-commit: a **process** crash (`kill -9`) loses nothing; an OS crash or power loss may trim the commits since the last WAL checkpoint, but the file is never corrupted.
+  A checkpoint runs about every 1,000 WAL pages (4 MB) and when the last connection closes.
+  On macOS it uses `F_FULLFSYNC` (`checkpoint_fullfsync=ON`), because a drive may reorder what a plain `fsync` hands it.
 - **`"never"`** — `synchronous=OFF`: no fsync, an OS crash can corrupt the file.
   Benchmarks and throwaway scratch stores only.
 
 Honesty note: process-crash durability **is** in-process testable and CI-gated (the `kill -9` test runs under `"commit"`).
-True power-loss durability rests on SQLite's `synchronous=FULL`/ `F_FULLFSYNC` settings — it cannot be exercised from within a process, so it is **settings-backed, not in-process tested**.
+True power-loss durability rests on SQLite's `synchronous` and `F_FULLFSYNC` settings — it cannot be exercised from within a process, so it is **settings-backed, not in-process tested**.
+It also rests on the drive: one that acknowledges a flush it did not do can lose or corrupt data under every policy.
 
 ### What we do *not* claim
 
