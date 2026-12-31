@@ -29,6 +29,7 @@ Does a full store run out of memory, and what is the simplest deployment in whic
 | the same with 3.9 GB of payload | about 1.5 GB | 40 to 46 MB, 81 MB peak |
 | 6,200,000 objects, cabinet schema | 2.5 GB | 22 to 57 MB, 69 MB peak |
 | web pod with 203 stores, three of them big | 1.7 GB | 111 MB |
+| import of 4,000 documents of 3 MB as blobs with 2,000,000 records of 8 indexed fields | 2.9 GB, killed at a 4 GB limit by the first snapshot or the close after it | 43 MB peak, in a 256 MB container |
 
 - Most of today's memory is a copy of the last indexed values per object, the reference maps, and one bitmap per distinct key; the bitmaps that make queries fast are only 1 to 8 MB.
 - A pod whose limit is too small is killed again and again until the limit is raised; no acknowledged commit was lost.
@@ -43,6 +44,7 @@ The price, at 1,000,000 objects:
 | range count over half of 45,000 distinct values | 2.9 |
 | commit: plain update | 1.35 |
 | commit: insert, or update of an indexed field | 1.8, less than 0.1 ms more |
+| that import, one commit per document with 500 records | 2.1 (603 s against 283 s) |
 | file size | 1.2 to 1.6 |
 
 It also makes the first count on a new snapshot take 1 ms instead of 1.7 s, so it would replace most of the index carry-forward built for #105.
