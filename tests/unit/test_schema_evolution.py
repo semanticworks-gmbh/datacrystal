@@ -62,6 +62,10 @@ def _full_name_of(old: dict) -> str:
     return f"{old['first']} {old['last']}"
 
 
+def _a_label_and_an_empty_list() -> tuple[str, list[str]]:
+    return "habits", []
+
+
 @pytest.fixture
 def quartz_stored_as_v1(store_factory: StoreFactory) -> None:
     """Store a one-field V1 quartz as the root list, then close the store."""
@@ -178,6 +182,26 @@ def test_filled_default_list_is_tracked_like_any_list(store_factory: StoreFactor
 
     assert tags == ["fresh"]
     third.close()
+
+
+@pytest.mark.guarantee("INV-7")
+def test_list_in_a_filled_tuple_default_is_tracked(store_factory: StoreFactory) -> None:
+    """Given a V1 quartz read through a class that adds a field defaulting to a tuple with a list
+    When "druse" is appended to that list, committed, and the store reopened
+    Then the list holds "druse"
+    """
+    _stored_v1_names_as_root(store_factory, "quartz")
+    _evolve(name=(str, REQUIRED),
+            habits=(tuple, dataclasses.field(default_factory=_a_label_and_an_empty_list)))
+    store = store_factory()
+    store.root[0].habits[1].append("druse")
+    store.commit()
+    store.close()
+
+    reopened = store_factory()
+
+    assert reopened.root[0].habits == ["habits", ["druse"]]
+    reopened.close()
 
 
 @pytest.mark.usefixtures("quartz_stored_as_v1")

@@ -68,7 +68,7 @@ Each delta is validated through the reference applier (gaps refuse loudly, re-ap
 The HTTP transport ships in the **`datacrystal[follower]`** extra and is imported lazily, so a bare `import datacrystal` stays inside the `{msgspec, pyroaring}` budget.
 
 A follower stays current by calling **`store.sync()`** — a synchronous, owner-thread catch-up that pulls the coordinator's deltas after the local watermark, applies them (a gap raises `DeltaGapError` → resync), and refreshes the live store; it returns the new watermark.
-Identity is by OID, so **re-query after a sync** — a live reference read *before* it sees stale field values.
+Identity is by OID, so **re-query after a sync and after each follower `commit()`** — a live reference read *before* it sees stale field values, and a further change to an entity that the commit sent is silently not sent.
 `sync()` is a follower-only method (a normal store raises) and refuses to run with buffered local writes.
 
 **`store.discard()`** drops all buffered (uncommitted) writes and re-reads the committed state from the backend, returning the current watermark — the rollback the `sync()` "buffered writes" error names.
@@ -295,6 +295,7 @@ They behave like normal lists/dicts, plus:
 
 One semantic to know: **assignment copies.**
 Containers are by-value parts of their owner — after `e.tags = data`, mutate through `e.tags`; later changes to the original `data` object do not reach the entity.
+Tracking sees the container's own methods and operators; `heapq.heappush(e.tags, x)` writes past them, so call `store.mark_dirty(e)` afterwards or the change is lost.
 (They also round-trip by value: two entities sharing one list become two lists after reopen.)
 
 ## What can be persisted

@@ -3,13 +3,14 @@
 An in-place mutation of a list or dict inside a CLEAN entity would bypass the one-shot
 ``__setattr__`` hook, so every list/dict entering an entity field is wrapped in a
 :class:`PersistentList`/:class:`PersistentDict` bound to its owner.
-Every mutator flips the owner to DIRTY *before* mutating, or raises ``FrozenEntityError``.
+Every mutator flips the owner to DIRTY right *before* mutating, or raises ``FrozenEntityError``.
 Wrapping COPIES: after ``e.tags = data``, mutate through ``e.tags``, not ``data``.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from operator import is_not
 from typing import TYPE_CHECKING, Any, Self, SupportsIndex, cast
 
 from datacrystal._errors import FrozenEntityError
@@ -32,9 +33,20 @@ def wrap_value(value: object, owner: object) -> object:
         return PersistentList(cast("list[Any]", value), owner=owner)
     if isinstance(value, dict):
         return PersistentDict(cast("dict[Any, Any]", value), owner=owner)
-    if type(value) is tuple:  # exactly tuple: NamedTuples pass through as-is
-        return tuple(wrap_value(item, owner) for item in cast("tuple[Any, ...]", value))
+    if isinstance(value, tuple):
+        return _wrap_tuple(cast("tuple[Any, ...]", value), owner)
     return value
+
+
+def _wrap_tuple(value: tuple[Any, ...], owner: object) -> tuple[Any, ...]:
+    """Wrap the containers inside a tuple or ``NamedTuple``; other subclasses pass through as-is."""
+    kind = type(value)
+    make = tuple if kind is tuple else getattr(kind, "_make", None)
+    if make is None:
+        return value
+    items = [wrap_value(item, owner) for item in value]
+    nothing_wrapped = all(new is old for new, old in zip(items, value, strict=True))
+    return value if nothing_wrapped else make(items)
 
 
 def _is_frozen_owner(owner: object) -> bool:
@@ -67,19 +79,24 @@ class PersistentList(list[Any]):
         if self._dc_owner is not None:
             touch(self._dc_owner)
 
-    # -- mutators: touch first (may raise), then mutate, wrapping new items --
+    # -- mutators: read and wrap the argument, touch (may raise), then mutate --
+    # Reading an argument can run caller code (an iterable, a sort key): a commit in there after
+    # the touch would flip the owner back to CLEAN and the rest of the change would be lost.
 
     def append(self, item: object) -> None:
+        wrapped = wrap_value(item, self._dc_owner)
         self._touch()
-        super().append(wrap_value(item, self._dc_owner))
+        super().append(wrapped)
 
     def extend(self, iterable: Iterable[object]) -> None:
+        items = [wrap_value(item, self._dc_owner) for item in iterable]
         self._touch()
-        super().extend(wrap_value(item, self._dc_owner) for item in iterable)
+        super().extend(items)
 
     def insert(self, index: SupportsIndex, item: object) -> None:
+        wrapped = wrap_value(item, self._dc_owner)
         self._touch()
-        super().insert(index, wrap_value(item, self._dc_owner))
+        super().insert(index, wrapped)
 
     def remove(self, item: object) -> None:
         self._touch()
@@ -96,22 +113,26 @@ class PersistentList(list[Any]):
     def sort(
         self, *, key: Callable[[Any], SupportsRichComparison] | None = None, reverse: bool = False
     ) -> None:
+        before = list(self)
+        ordered = sorted(before, key=key, reverse=reverse)
+        if len(before) != len(self) or any(map(is_not, before, self)):
+            raise ValueError("list modified during sort")
         self._touch()
-        super().sort(key=key, reverse=reverse)
+        super().__setitem__(slice(None), ordered)
 
     def reverse(self) -> None:
         self._touch()
         super().reverse()
 
     def __setitem__(self, index: SupportsIndex | slice, value: object) -> None:
-        self._touch()
         if isinstance(index, slice):
-            super().__setitem__(
-                index,
-                [wrap_value(item, self._dc_owner) for item in cast("Iterable[object]", value)],
-            )
+            items = [wrap_value(item, self._dc_owner) for item in cast("Iterable[object]", value)]
+            self._touch()
+            super().__setitem__(index, items)
         else:
-            super().__setitem__(index, wrap_value(value, self._dc_owner))
+            wrapped = wrap_value(value, self._dc_owner)
+            self._touch()
+            super().__setitem__(index, wrapped)
 
     def __delitem__(self, index: SupportsIndex | slice) -> None:
         self._touch()
@@ -155,11 +176,12 @@ class PersistentDict(dict[Any, Any]):
         if self._dc_owner is not None:
             touch(self._dc_owner)
 
-    # -- mutators ------------------------------------------------------------
+    # -- mutators: read and wrap the argument, touch, then mutate, as in PersistentList --
 
     def __setitem__(self, key: object, value: object) -> None:
+        wrapped = wrap_value(value, self._dc_owner)
         self._touch()
-        super().__setitem__(key, wrap_value(value, self._dc_owner))
+        super().__setitem__(key, wrapped)
 
     def __delitem__(self, key: object) -> None:
         self._touch()
@@ -178,15 +200,16 @@ class PersistentDict(dict[Any, Any]):
         super().clear()
 
     def update(self, *args: _UpdateSource, **kwargs: object) -> None:
+        items = {key: wrap_value(value, self._dc_owner)
+                 for key, value in dict(*args, **kwargs).items()}
         self._touch()
-        for key, value in dict(*args, **kwargs).items():
-            super().__setitem__(key, wrap_value(value, self._dc_owner))
+        super().update(items)
 
     def setdefault(self, key: object, default: object = None) -> Any:  # noqa: ANN401 - public value type is dynamic, as in dict[Any, Any]
         if key in self:
             return self[key]
-        self._touch()
         wrapped = wrap_value(default, self._dc_owner)
+        self._touch()
         super().__setitem__(key, wrapped)
         return wrapped
 

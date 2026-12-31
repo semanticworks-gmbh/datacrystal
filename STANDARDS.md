@@ -35,7 +35,7 @@ Cite a rule by its slug.
 
 ### verified-guarantees
 - **Rule:** A guarantee in `docs/design/GUARANTEES.md` states what must always hold, whether it is critical, where the code enforces it, its checks and its known limits; each check is a test marked `@pytest.mark.guarantee("<ID>")`; a critical guarantee has a check on the real code that fails when the enforcement is removed, and the entry records that removal check; only the owner approves changing or removing a guarantee.
-- **Applies to:** the guarantees listed there, a pilot on invariants 3, 5 and 10 and on ADR-008 R8.
+- **Applies to:** the guarantees listed there, a pilot on invariants 3, 5, 7 and 10 and on ADR-008 R8.
 - **Enforced by:** ci — `tests/fitness/test_guarantees.py` compares the checks named in the file with the markers in both directions; review for the rest — the author removes the enforcement once and runs the checks when an entry or its enforcement changes; cannot see: a check that passes whatever the code does, a limit nobody wrote down.
 - **Example:** `tests/unit/test_lock.py::test_commit_after_a_lost_lease_is_refused`
 - **How:** `docs/design/PROVING.md`; in Claude Code the skill `prove-guarantee`.

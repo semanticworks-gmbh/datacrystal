@@ -97,7 +97,7 @@ shebangs — `rm -rf .venv && uv sync`.
 
 ## Load-bearing invariants (violating one = an architectural regression, not a style issue)
 
-The checks and known limits of 3, 5 and 10 are in [`docs/design/GUARANTEES.md`](docs/design/GUARANTEES.md) (a pilot; standard `verified-guarantees`).
+The checks and known limits of 3, 5, 7 and 10 are in [`docs/design/GUARANTEES.md`](docs/design/GUARANTEES.md) (a pilot; standard `verified-guarantees`).
 To check whether something always holds, follow [`docs/design/PROVING.md`](docs/design/PROVING.md).
 
 1. **No pickle anywhere** — decode must stay structurally incapable of executing code.

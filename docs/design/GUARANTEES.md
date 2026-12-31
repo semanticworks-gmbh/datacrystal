@@ -4,7 +4,7 @@ What must always hold, where the code enforces it, and which check would notice 
 The rule behind this file is `verified-guarantees` in [STANDARDS.md](../../STANDARDS.md); `tests/fitness/test_guarantees.py` keeps the checks named here and the `@pytest.mark.guarantee` markers in the tests identical.
 How to find and prove one is in [PROVING.md](PROVING.md).
 
-This is a pilot on one ruling of [ADR-008](ADR-008-permissions-contract.md) and three of the invariants in [AGENTS.md](../../AGENTS.md#load-bearing-invariants-violating-one--an-architectural-regression-not-a-style-issue), which stays their authority; the numbers are the same.
+This is a pilot on one ruling of [ADR-008](ADR-008-permissions-contract.md) and four of the invariants in [AGENTS.md](../../AGENTS.md#load-bearing-invariants-violating-one--an-architectural-regression-not-a-style-issue), which stays their authority; the numbers are the same.
 The other invariants and the other testable rulings of ADR-008 follow only if the pilot proves useful.
 
 ## Kinds of check
@@ -63,6 +63,35 @@ TIDs come from a sequence, never from the clock, and a rejected or failed commit
 - **Removal check:** 2026-12-30, `_outcome_of` replaced by a wait that a second Ctrl-C ends; both `test_commit_after_an_interrupted_*` checks failed for two interrupts
 - **Removal check:** 2026-12-30, the comparison weakened to refuse only a lower TID; `test_batch_past_the_next_tid_is_refused` failed on both backends
 - **Limit:** only an interrupt during the write (P2) is covered; one that lands in the owner's own steps right before or after it can still lose the buffered changes or leave the store a TID ahead
+
+### INV-7 · No in-place change is lost
+
+Every in-place change of a list or dict held by an entity field, made through its own methods and operators, is in the store after the next commit, and a committed frozen owner's container raises `FrozenEntityError` and stays unchanged.
+
+- **Critical:** yes
+- **Enforced in:** `PersistentList` and `PersistentDict` (each mutator reads and wraps its argument, then calls `_touch`, then changes itself), `wrap_value` (wraps at every depth, inside a `NamedTuple` too), `_bind_frozen_containers` (at commit) and `Store._resolve` (on load)
+- **Check (exhaustive):** `test_no_two_list_changes_are_lost`
+- **Check (exhaustive):** `test_no_two_dict_changes_are_lost`
+- **Check (exhaustive):** `test_no_change_after_a_move_is_lost`
+- **Check (exhaustive):** `test_no_operation_changes_a_frozen_owners_container`
+- **Check (fitness):** `test_every_changing_method_of_a_builtin_is_overridden`
+- **Check (test):** `test_list_extended_by_a_committing_iterable_survives_reopen`
+- **Check (test):** `test_list_inside_a_named_tuple_survives_reopen`
+- **Check (test):** `test_list_in_a_filled_tuple_default_is_tracked`
+- **Check (test):** `test_container_mutation_without_the_entity_reference_survives_reopen`
+- **Removal check:** 2026-12-31, before these checks existed the whole suite passed without the tracking of `*=`, `+=`, `|=` or `popitem`
+- **Removal check:** 2026-12-31, each call of `_touch` removed in turn, then `+=` and `|=`, the wrapping of new items per method, the frozen refusal, the binding of frozen containers at commit, the copy for another owner, the wrapping inside a `NamedTuple` and inside a default; the checks failed every time
+- **Removal check:** 2026-12-31, `extend`, a slice assignment, `sort` and `update` changed back to mark the owner before they read their argument; the checks failed all four times
+- **Removal check:** 2026-12-31, `append`, `insert`, item assignment, `setdefault` and `update` changed back to wrap a value after marking the owner; the checks failed every time
+- **Limit:** the exhaustive scope is every pair of 35 list or 23 dict operations, with and without a commit between, on one small container that is the field itself or sits in a list, a dict, a tuple or a `NamedTuple`; six ways to move a container are followed by one operation each
+- **Limit:** C code that writes into a list without calling its methods is not seen: `heapq` on a field's list, or `list.append(tags, x)`, loses the change and gets past a frozen owner; call `store.mark_dirty()` on the owner, or assign the list again
+- **Limit:** calling `__init__` on a live container is not tracked
+- **Limit:** a list inside a `msgspec.Struct`, or inside a tuple subclass that is no `NamedTuple`, is stored but not wrapped, so a change to it is lost
+- **Limit:** a commit from the `__eq__`, `__hash__` or `__index__` of an item, key or index, run by the change itself, can still lose that change
+- **Limit:** a frozen entity's containers can be changed until its first commit
+- **Limit:** a change to an entity read before `store.discard()` is not promised to be committed
+- **Limit:** on a follower, a change to an entity that an accepted `commit()` already sent is silently not sent, whether made in place or by assignment, and the next `commit()` returns `None`; read the entity again after each commit
+- **Limit:** a `bytearray` is no list or dict: a change inside one is not tracked, assign it again
 
 ### INV-10 · One writer per store
 

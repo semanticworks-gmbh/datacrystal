@@ -9,7 +9,8 @@ mutating; frozen owners raise.
 from __future__ import annotations
 
 import gc
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
 
 import pytest
 
@@ -24,6 +25,60 @@ class FrozenWithList:
     """A frozen entity holding a list, whose container must raise on mutation."""
 
     items: list
+
+
+class Shelf(NamedTuple):
+    """A labelled shelf, a by-value part of its owner."""
+
+    label: str
+    specimens: list[str]
+
+
+@dc.entity
+class Cabinet:
+    """An entity holding a NamedTuple with a list inside."""
+
+    top: Any
+
+
+def _names_with_a_commit_between(store: dc.Store) -> Iterator[str]:
+    """Yield two names and commit after the first, as an import that commits in batches."""
+    yield "quartz"
+    store.commit()
+    yield "calcite"
+
+
+class _CommittingList(list[str]):
+    """A list that commits the store after each item it yields."""
+
+    def __init__(self, names: list[str], store: dc.Store) -> None:
+        super().__init__(names)
+        self._store = store
+
+    def __iter__(self) -> Iterator[str]:
+        for name in super().__iter__():
+            yield name
+            self._store.commit()
+
+
+def _key_replacing_in(tags: list[str]) -> Callable[[str], str]:
+    """Return a sort key that replaces the first item of the list it is sorting."""
+
+    def key(tag: str) -> str:
+        tags[0] = "late"
+        return tag
+
+    return key
+
+
+def _key_appending_to(tags: list[str]) -> Callable[[str], str]:
+    """Return a sort key that appends to the list it is sorting."""
+
+    def key(tag: str) -> str:
+        tags.append("late")
+        return tag
+
+    return key
 
 
 def test_inplace_list_append_on_clean_entity_commits(store_factory: StoreFactory) -> None:
@@ -513,6 +568,7 @@ def test_container_alone_keeps_its_owner_alive_for_commit(store: dc.Store) -> No
     assert tid is not None
 
 
+@pytest.mark.guarantee("INV-7")
 def test_container_mutation_without_the_entity_reference_survives_reopen(
     store_factory: StoreFactory,
 ) -> None:
@@ -536,4 +592,107 @@ def test_container_mutation_without_the_entity_reference_survives_reopen(
 
     assert found is not None
     assert found.tags == ["still-tracked"]
+    reopened.close()
+
+
+@pytest.mark.guarantee("INV-7")
+def test_list_extended_by_a_committing_iterable_survives_reopen(
+    store_factory: StoreFactory,
+) -> None:
+    """Given a committed empty root list
+    When it is extended by an iterable that commits between two names, committed and reopened
+    Then the root holds both names
+    """
+    store = store_factory()
+    store.root = []
+    store.commit()
+    store.root.extend(_names_with_a_commit_between(store))
+    store.commit()
+    store.close()
+
+    reopened = store_factory()
+
+    assert reopened.root == ["quartz", "calcite"]
+    reopened.close()
+
+
+def test_list_extended_by_itself_is_doubled(tagged_store: dc.Store) -> None:
+    """Given a committed mineral tagged ["c", "a", "b"]
+    When its tags are extended with themselves
+    Then every tag occurs twice, as in a builtin list
+    """
+    tagged_store.root.tags.extend(tagged_store.root.tags)
+
+    assert tagged_store.root.tags == ["c", "a", "b", "c", "a", "b"]
+
+
+@pytest.mark.guarantee("INV-7")
+def test_list_inside_a_named_tuple_survives_reopen(store_factory: StoreFactory) -> None:
+    """Given a committed cabinet whose top shelf is a NamedTuple with an empty list
+    When "quartz" is appended to that list, committed, and the store reopened
+    Then the shelf reads back with quartz on it
+    """
+    store = store_factory()
+    store.root = Cabinet(top=Shelf("top", []))
+    store.commit()
+    store.root.top.specimens.append("quartz")
+    store.commit()
+    store.close()
+
+    reopened = store_factory()
+
+    assert reopened.root.top == ["top", ["quartz"]]
+    reopened.close()
+
+
+def test_named_tuple_keeps_its_type_when_its_list_is_wrapped() -> None:
+    """Given a NamedTuple holding a list
+    When a cabinet is built with it
+    Then the field is still that NamedTuple with the same values
+    """
+    cabinet = Cabinet(top=Shelf("top", ["quartz"]))
+
+    assert isinstance(cabinet.top, Shelf)
+    assert cabinet.top == Shelf("top", ["quartz"])
+
+
+def test_sort_refuses_a_key_that_changes_the_list() -> None:
+    """Given a mineral with one tag
+    When its tags are sorted by a key that appends to them
+    Then ValueError is raised, as by a builtin list
+    """
+    tags = Mineral(qid="Q1", name="quartz", tags=["a"]).tags
+
+    with pytest.raises(ValueError, match="modified during sort"):
+        tags.sort(key=_key_appending_to(tags))
+
+
+def test_sort_refuses_a_key_that_replaces_an_item() -> None:
+    """Given a mineral with one tag
+    When its tags are sorted by a key that replaces that tag
+    Then ValueError is raised and the replacement is kept
+    """
+    tags = Mineral(qid="Q1", name="quartz", tags=["a"]).tags
+
+    with pytest.raises(ValueError, match="modified during sort"):
+        tags.sort(key=_key_replacing_in(tags))
+
+    assert tags == ["late"]
+
+
+def test_field_assigned_a_list_that_commits_survives_reopen(store_factory: StoreFactory) -> None:
+    """Given a committed cabinet with an empty top
+    When top is assigned a list that commits the store while it is read, committed and reopened
+    Then the cabinet holds the list
+    """
+    store = store_factory()
+    store.root = Cabinet(top=None)
+    store.commit()
+    store.root.top = _CommittingList(["quartz"], store)
+    store.commit()
+    store.close()
+
+    reopened = store_factory()
+
+    assert reopened.root.top == ["quartz"]
     reopened.close()
