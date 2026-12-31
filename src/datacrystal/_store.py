@@ -35,6 +35,7 @@ from datacrystal._conditions import (
     Or,
     Pred,
     apply_window,
+    is_unordered,
     order_by_values,
     parse_order_by,
     query_target,
@@ -3097,8 +3098,8 @@ def _order_by_attr(objs: list[Any], field: str, descending: bool) -> list[Any]:
     NULLs last, stable ascending-OID tiebreak (``objs`` arrive ascending-OID from
     ``get_many``, and a stable sort preserves that within equal values).
     """
-    present = [o for o in objs if getattr(o, field) is not None]
-    absent = [o for o in objs if getattr(o, field) is None]
+    present = [o for o in objs if not is_unordered(getattr(o, field))]
+    absent = [o for o in objs if is_unordered(getattr(o, field))]
     present.sort(key=lambda o: getattr(o, field), reverse=descending)
     return present + absent
 
@@ -3110,8 +3111,8 @@ def _order_rows(rows: list[tuple[int, dict[str, Any]]], field: str,
     NULLs last, stable ascending-OID tiebreak (``rows`` arrive ascending-OID from the candidate
     scan).
     """
-    present = [r for r in rows if r[1][field] is not None]
-    absent = [r for r in rows if r[1][field] is None]
+    present = [r for r in rows if not is_unordered(r[1][field])]
+    absent = [r for r in rows if is_unordered(r[1][field])]
     present.sort(key=lambda r: r[1][field], reverse=descending)
     return present + absent
 

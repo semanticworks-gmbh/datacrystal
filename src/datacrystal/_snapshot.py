@@ -24,6 +24,7 @@ from datacrystal._conditions import (
     Or,
     Pred,
     apply_window,
+    is_unordered,
     parse_order_by,
     query_target,
     validate_window,
@@ -242,8 +243,8 @@ def _order_views(views: list[EntityView], field: str,
 
     NULLs go last; ``views`` arrive ascending-OID, which the stable sort keeps as the tiebreak.
     """
-    present = [v for v in views if getattr(v, field) is not None]
-    absent = [v for v in views if getattr(v, field) is None]
+    present = [v for v in views if not is_unordered(getattr(v, field))]
+    absent = [v for v in views if is_unordered(getattr(v, field))]
     present.sort(key=lambda v: getattr(v, field), reverse=descending)
     return present + absent
 
