@@ -15,9 +15,8 @@ Pair it with ``follower.py`` (terminal 2). Both scripts declare the SAME ``@enti
 classes (a follower can only resolve a type it defines under the same module path —
 run both as scripts, so both are ``__main__``). **Keep the model block below in sync
 with follower.py.** Needs ``datacrystal[web]`` plus an ASGI server (``pip install uvicorn``; the
-repo's ``uv sync`` already includes it). Stop it with Ctrl-C — a clean shutdown releases the
-single-writer lease, so an immediate restart on the same ``--path`` reclaims it at once (an abrupt
-``kill -9`` leaves the lease to age out, ~20 s).
+repo's ``uv sync`` already includes it). Stop it with Ctrl-C; the store can be
+opened again at once on the same ``--path``, also after an abrupt ``kill -9``.
 """
 
 from __future__ import annotations
@@ -128,7 +127,7 @@ def main() -> None:
     try:
         uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
     finally:
-        store.close()  # releases the single-writer lease (a clean stop frees it at once)
+        store.close()  # releases the single-writer lock
         log.close()
 
 

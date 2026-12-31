@@ -38,8 +38,7 @@ tier for query), not a bug to fix.
 
 ## Tier 1 — multiple processes, one machine (`uvicorn --workers N`)
 
-- **Default: workers=1 + asyncio.** The v0.x lease lock file turns the misconfiguration into a
-  loud error instead of corruption.
+- **Default: workers=1 + asyncio**: the lock file turns the misconfiguration into a loud error instead of corruption.
 - **When needed: 1 writer process + N read-only processes.** SQLite WAL already allows concurrent
   cross-process readers beside one writer at the file level; reader processes open the store
   read-only at a commit watermark and refresh at watermarks (v1.x roadmap item). Writes fan in to
