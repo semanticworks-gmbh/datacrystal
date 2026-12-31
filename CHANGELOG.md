@@ -38,6 +38,19 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   These methods now read their argument first, so an iterable that raises leaves the container unchanged.
 - A list or dict inside a `NamedTuple` field, or inside a tuple that fills a field added to the class, is tracked like any other; before, a change to it was silently not committed, and a frozen owner did not refuse it.
 - `tags.extend(tags)` and `tags += tags` double the list as a builtin one does; before, the list grew without end.
+- A damaged `index.cache` is rebuilt from the records, as documented: the file now starts with a checksum.
+  Before, a damaged file that still decoded gave wrong answers or a `ValueError` on every open, and a power loss can leave one because the cache is never synced.
+  A cache written by an earlier version is ignored once and rebuilt.
+- An `index.cache` at another watermark than its store is deleted at open, and `cache_index=False` deletes any.
+  Before, a store that went back (a power loss, a restored backup) and then reached the watermark of the old cache with other commits could answer queries for the lost ones.
+- The delta log, the Parquet mirror and the full-text index keep their promises through a power loss on macOS too: the manifests of the first two are written with `F_FULLFSYNC`, and the index file sets `PRAGMA fullfsync=ON`.
+  Before, a manifest could name bytes that never landed, and the full-text file could be damaged.
+  Each flush or applied commit costs one to three `F_FULLFSYNC` there (about 4 ms each); a larger `flush_every` on the log and the mirror spreads the cost.
+- `ArrowMirror` syncs a compacted segment before its manifest names it and the segments it replaced are deleted, on every platform.
+  Before, a power loss right after a compaction could lose the mirrored rows.
+- On macOS a power loss can no longer damage a store opened with `durability="interval"`, the default.
+  SQLite synced WAL checkpoints with a plain `fsync` there, which the drive may reorder; every connection now sets `PRAGMA checkpoint_fullfsync=ON`, the one of a snapshot or blob stream that outlives its store included.
+  A checkpoint costs a few milliseconds more on macOS, a commit between checkpoints costs nothing, and other platforms are unchanged.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).

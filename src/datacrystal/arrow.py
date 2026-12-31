@@ -13,7 +13,6 @@ import datetime as _dt
 import decimal as _decimal
 import hashlib
 import json
-import os
 import re
 import shutil
 from collections.abc import Callable, Iterable, Mapping
@@ -22,6 +21,7 @@ from typing import Any, Self, cast
 
 import msgspec
 
+from datacrystal._durable import sync_path, write_manifest
 from datacrystal._entity import TYPES_BY_NAME, type_info
 from datacrystal._errors import DataCrystalError, ReadDeniedError
 from datacrystal._permissions import PERM_FIELDS, is_root
@@ -311,12 +311,15 @@ def _safe_dirname(typename: str) -> str:
     return f"{stem}-{hashlib.sha1(typename.encode()).hexdigest()[:8]}"
 
 
-def _fsync_path(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _write_segment_file(table: pa.Table, path: Path) -> None:
+    """Write one segment and sync it, before a manifest may name it.
+
+    Otherwise a crash leaves the manifest pointing at bytes that never landed: the watermark
+    would lie (spec §4.3), and a compaction has already deleted the segments it replaced.
+    """
+    _write_table(table, path)
+    sync_path(path)
+    sync_path(path.parent)
 
 
 class _TableState:
@@ -707,12 +710,7 @@ class ArrowMirror:
         directory = self._segment_dir(typename)
         directory.mkdir(parents=True, exist_ok=True)
         name = f"seg-{state.next_segment:06d}.parquet"
-        _write_table(table, directory / name)
-        # The manifest is the commit point: a segment it names must be ON
-        # DISK first, or a crash leaves the manifest pointing at bytes that
-        # never landed (the watermark would lie — spec §4.3).
-        _fsync_path(directory / name)
-        _fsync_path(directory)
+        _write_segment_file(table, directory / name)
         state.segments.append(name)
         state.next_segment += 1
 
@@ -783,7 +781,7 @@ class ArrowMirror:
         )
         directory = self._segment_dir(typename)
         name = f"seg-{state.next_segment:06d}.parquet"
-        _write_table(live, directory / name)
+        _write_segment_file(live, directory / name)
         obsolete = [directory / old for old in state.segments]
         state.segments = [name]
         state.next_segment += 1
@@ -795,7 +793,7 @@ class ArrowMirror:
         return self._dir / "manifest.json"
 
     def _write_manifest(self) -> None:
-        manifest = {
+        manifest: dict[str, object] = {
             "format": MIRROR_FORMAT,
             "version": MIRROR_VERSION,
             "contract_version": CONTRACT_VERSION,
@@ -814,13 +812,7 @@ class ArrowMirror:
                 for typename, state in sorted(self._tables.items())
             },
         }
-        tmp = self._manifest_path().with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=1, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._manifest_path())
-        _fsync_path(self._dir)
+        write_manifest(self._manifest_path(), manifest)
 
     def _load_manifest(self) -> None:
         path = self._manifest_path()

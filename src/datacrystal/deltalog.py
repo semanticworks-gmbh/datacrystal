@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+from datacrystal._durable import sync_path, write_manifest
 from datacrystal._errors import DataCrystalError
 from datacrystal.contract.applier import (
     CONTRACT_VERSION,
@@ -50,14 +51,6 @@ class DeltaLogConfigError(DataCrystalError):
     than misread, as ``NewerStoreError`` does), or ``flush_every`` is below 1, or
     ``max_segment_bytes`` is too small to hold one frame.
     """
-
-
-def _fsync_path(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class _Segment:
@@ -270,7 +263,7 @@ class DeltaLog:
             f.flush()
             os.fsync(f.fileno())
         if created:
-            _fsync_path(self._dir / "data")  # the new file's dir entry must land too
+            sync_path(self._dir / "data")  # the new file's dir entry must land too
         if seg.first_tid == 0:
             seg.first_tid = self._buffer[0][0]
         seg.last_tid = self._buffer[-1][0]
@@ -338,7 +331,7 @@ class DeltaLog:
         return self._dir / "manifest.json"
 
     def _write_manifest(self) -> None:
-        manifest = {
+        manifest: dict[str, object] = {
             "format": LOG_FORMAT,
             "version": LOG_VERSION,
             "contract_version": CONTRACT_VERSION,
@@ -356,13 +349,7 @@ class DeltaLog:
                 for seg in self._segments
             ],
         }
-        tmp = self._manifest_path().with_suffix(".json.tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(manifest, f, indent=1, sort_keys=True)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, self._manifest_path())
-        _fsync_path(self._dir)
+        write_manifest(self._manifest_path(), manifest)
 
     def _load_manifest(self) -> None:
         path = self._manifest_path()

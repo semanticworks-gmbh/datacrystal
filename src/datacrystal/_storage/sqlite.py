@@ -5,6 +5,8 @@ Records are opaque msgpack blobs; SQLite's journal gives crash atomicity (KICKOF
 ``"commit"`` is FULL plus fullfsync on macOS, so every acked commit survives power loss;
 ``"interval"`` (default) is WAL group-commit, losing at most the commits since the last checkpoint
 on OS crash; ``"never"`` is for scratch stores, where OS crash can corrupt the file.
+A checkpoint tears the file if its pages land before the WAL they come from, and on macOS a plain
+fsync does not keep that order, so every connection sets ``checkpoint_fullfsync``.
 """
 
 from __future__ import annotations
@@ -244,6 +246,8 @@ class SqliteReadView:
         # (query_only is enforced below, belt and braces over discipline).
         self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._conn.execute("PRAGMA query_only=ON")
+        # query_only does not stop a checkpoint: a view closed after its store runs the last one.
+        self._conn.execute("PRAGMA checkpoint_fullfsync=ON")
         self._conn.execute("BEGIN")
         # The read transaction (and with it the snapshot boundary) starts at
         # the first read, not at BEGIN — pin it now.
@@ -289,6 +293,7 @@ class SqliteBackend:
         # issues concurrent *writes* (single IO worker + owner confinement).
         self._conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA checkpoint_fullfsync=ON")  # the platforms without it ignore it
         if durability == "commit":
             self._conn.execute("PRAGMA synchronous=FULL")
             if sys.platform == "darwin":

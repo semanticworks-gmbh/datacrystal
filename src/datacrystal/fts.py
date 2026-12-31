@@ -250,6 +250,9 @@ class FullTextIndex:
         if _wipe and not str(path).startswith(":memory:"):
             Path(path).unlink(missing_ok=True)
         self._conn = sqlite3.connect(str(path), isolation_level=None)
+        # A rollback journal protects the file only if it lands before the pages it covers, and on
+        # macOS a plain fsync does not keep that order.
+        self._conn.execute("PRAGMA fullfsync=ON")
         try:
             self._create_or_check_schema()
             row = self._conn.execute(

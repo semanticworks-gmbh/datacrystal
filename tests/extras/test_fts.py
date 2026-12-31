@@ -1315,3 +1315,17 @@ def test_protected_bootstrap_from_a_root_snapshot_mirrors_every_secret(
         hits = idx.search("crystal", snapshot=snap)
 
     assert len(hits) == 2
+
+
+# -- power loss --------------------------------------------------------------------
+
+
+def test_index_file_empties_the_drive_cache_at_every_sync(tmp_path: Path) -> None:
+    """Given a full-text index file, which commits through a rollback journal
+    When its fullfsync pragma is read
+    Then it is on: with a plain fsync a macOS drive may write the index before its journal
+    """
+    with FullTextIndex(tmp_path / "gems.fts", fulltext=GEM_FULLTEXT) as index:
+        (fullfsync,) = index._conn.execute("PRAGMA fullfsync").fetchone()
+
+    assert fullfsync == 1

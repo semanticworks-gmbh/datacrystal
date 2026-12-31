@@ -272,10 +272,10 @@ def encode_scalar_tree(tree: object) -> bytes:
     return _ENCODER.encode(swizzle(tree, _no_oid))
 
 
-def decode_scalar_tree(payload: bytes) -> Any:  # noqa: ANN401 - a decoded tree of any shape; callers index it
+def decode_scalar_tree(payload: bytes | memoryview) -> Any:  # noqa: ANN401 - a decoded tree of any shape; callers index it
     """Decode what :func:`encode_scalar_tree` wrote, restoring datetime, date and time (#106)."""
     return _DECODER.decode(payload)
 
 
-def crc(payload: bytes) -> int:
+def crc(payload: bytes | memoryview) -> int:
     return zlib.crc32(payload) & 0xFFFFFFFF

@@ -105,6 +105,7 @@ A refresh rebuilds the index from the records; the watermark-stamped sidecar is 
 
 The index is derived data in its own SQLite file: rebuildable from `store.snapshot()` at any time, never inside the store's commit transaction, and applied O(delta) (COMMIT-DELTA-v1 section 5, invariant 11).
 Watermark, type lineage and document rows move in one sidecar transaction per delta, so a crash mid-apply rolls back whole and replay resumes from the persisted watermark.
+That holds for a power loss on macOS only with `fullfsync=ON`, since the rollback journal must land before the pages it covers; an applied commit takes about 13 ms there.
 
 - **Three columns per prose field.** `f_<field>` holds the fold-normalized exact tokens, `s_<field>` the fold-normalized Snowball stems, both written and queried through the same Python normalization, so consistency holds by construction; `r_<field>` keeps the raw text UNINDEXED as the snippet source. Queries match `f_` and `s_`, and BM25 weights prefer exact (2.0 against 1.0).
 - **Stem first, fold after.** Snowball stemmers need the diacritics the fold removes (Russian `й` and `ё` steer the suffix tables), so tokens are stemmed in lowercase NFC form and the stems are folded, identically at index and query time.
@@ -128,4 +129,7 @@ That is enforcement, not elevation: bootstrap never derives a root handle for th
 ## Durability policy of the SQLite backend
 
 `durability="commit"` is `synchronous=FULL` plus `fullfsync=ON` on macOS, whose `F_FULLFSYNC` floor of about 4 ms was measured in the feasibility study; honesty over speed.
+`durability="interval"` is `synchronous=NORMAL` plus `checkpoint_fullfsync=ON`, on read views too, because a view closed after its store runs the last checkpoint.
+A checkpoint tears the file if its pages land before the WAL they come from, and `man 2 fsync` on macOS says the drive may write in any order.
+In a simulation of 2026-12-31 (60 commits, a checkpoint every 40 WAL pages, F_FULLFSYNC as the only sync that keeps an order) about a quarter of the power-loss states were damaged without the pragma and none of 1,502 with it.
 `durability="never"` is for benchmarks and scratch stores only; an OS crash or power loss can corrupt the file.
