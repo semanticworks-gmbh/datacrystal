@@ -1,19 +1,40 @@
 # ADR-009: Index rows in the store file, read through one memory limit per process
 
-Status: **Proposed (owner decision pending)**, 2026-12-31.
+Status: **Proposed**, 2026-12-31, revised 2027-01-01.
 It would amend invariant 11 and [ADR-005](ADR-005-index-cache.md), and grow the storage protocol, which needs an ADR ([ADR-002](ADR-002-storage-read-views.md)).
 It takes over the purpose for which number 006 was reserved (issue #69): loading only the index keys a query touches.
+Evidence, detailed tables, test plan and order of work are in [SPIKE-index-rows.md](SPIKE-index-rows.md).
 
-## Context
+Marks: **[M]** measured on the final prototype, **[M-]** measured on an earlier form and not repeated, **[C]** calculated or read from the code.
+
+## Decisions for the owner
+
+1. **Accept index rows inside the commit transaction?**
+   Memory gets a limit; writes get slower, and more so with each indexed field.
+   A single insert takes about 1.4 to 2.4 times as long with 2 indexed fields and 2 to 6 times with 7.
+   Recommendation: yes, if bounded memory matters more than write speed.
+2. **A field becomes `Unique` while old records hold the same value twice.**
+   Proposed: open as today, `get()` returns the same object as today, and one log event names the field and the number of duplicates.
+   Stricter alternative: open, but raise a clear error at the first use of that class.
+   It would not hide the duplicates, but it breaks code that works today.
+3. **Should `Store.open` build missing rows and block meanwhile?**
+   Recommendation: yes.
+   It happens once after the upgrade and after a change of index markers.
+4. **A `Decimal` that no `float` equals, in a field not declared `Decimal`:** keep it under its own tag, or refuse it at the commit?
+   Recommendation: keep it; refusing breaks code that works today.
+5. **Numbers and text in one `SortedIndex` field:** accept the commit and raise where an order is needed (proposed), or refuse the commit?
+6. **Fix the defects in today's engine first**, in their own PRs?
+   Recommendation: yes.
+
+## Why
 
 Today every index lives in Python memory, so memory grows with the number of objects and keys and has no limit: 1.5 GB for 1,000,000 objects with 8 indexed fields ([SPIKE-memory-and-deployment.md](SPIKE-memory-and-deployment.md)).
-A throwaway prototype on commit b83b740 keeps the indexes as rows in SQLite.
-An independent check of its first form found wrong answers, slow ranges and unbounded cases; the design below is the corrected form.
-Results are marked **[M]** (measured on it), **[M1]** (measured on the first form, not repeated), **[C]** (calculated or read from the code) and **[A]** (assumed).
+A prototype on commit b83b740 keeps the indexes as rows in SQLite and reads them through a cache with a byte limit.
+It gives the same answers as today, apart from the changes named below.
 
 ## Decision
 
-### 1. The rows
+### 1. Rows
 
 On SQLite, every index is stored in `data.sqlite` and written in the transaction of the commit it belongs to.
 
@@ -23,11 +44,11 @@ On SQLite, every index is stored in `data.sqlite` and written in the transaction
 | `ix_unique` | field number and key to OID |
 | `ix_post` | field number, key and OID block to a bitmap, or to the plain OID if it is only one, with a CRC32 |
 
-- The objects of a class (one bitmap per stored record shape), the holders of `None` and NaN, and the reverse references of `incoming()` are bitmaps too.
-- A commit reads the stored record of each changed object, compares its indexed values with the new ones and writes only the difference.
-  A class without indexed fields and with one shape skips that read, unless `incoming()` is in use.
-- The **CRC is required**: with three flipped bits in a bitmap, 18 of 300 tries gave a different set without any error [M1].
-- The memory backend keeps today's in-memory index and is the second implementation that the property tests compare with.
+- The objects of a class, the holders of `None` and NaN, and the reverse references of `incoming()` are bitmaps too.
+- For a changed object a commit reads the stored record, compares the indexed values and writes only the difference; a new object needs no such read.
+- An added OID is merged into its row by one statement, without a read before it.
+  A commit that changes more than 1,000 rows writes them in key order, so each page is written once.
+- The memory backend keeps today's in-memory index; the property tests compare the two.
 
 ### 2. Keys
 
@@ -36,202 +57,130 @@ One SQL value stands for all Python values that are equal, and SQL order is Pyth
 | Python value | SQL value |
 |---|---|
 | `bool`, `int` up to 64 bits signed, `float` | number (SQLite compares integers and reals exactly) |
-| `int` and `float` from 2^63 up, infinity | tagged bytes that sort after all other numbers |
+| `int` and `float` from 2^63 up, infinity | tagged bytes after all other numbers |
 | `str` | text (UTF-8 order is code point order) |
-| naive `datetime`, aware `datetime`, `date` | three different tags, then microseconds or days |
+| naive `datetime`, aware `datetime`, `date` | three tags, then microseconds or days |
 | every number in a `Decimal` field | tag, sign, exponent, digits; `1.5` and `1.50` are one key |
-| a `Decimal` that no `float` equals, in a field not declared `Decimal` | a tag of its own, then the same bytes |
-| NaN, `None` | two tags after everything else; both sort last together, and NaN equals nothing |
+| a `Decimal` that no `float` equals, in another field | a tag of its own, then the same bytes |
+| NaN, `None` | two tags after everything else; NaN equals nothing |
 
 - A range reads only the interval of its own kind.
-  A literal of the wrong type raises `TypeError` as today, because it is first compared with one stored key.
-- **A literal without a key** (an integer below -2^63, a `Decimal` between two floats) moves the bound to the next number that has one.
-- A literal of any other type is compared with each stored key in Python: slow, but right.
-- **The `Decimal` in an undeclared field (recommended rule):** store it under its own tag.
-  Equality is exact; a range or an ordering on a field that holds such a key compares in Python, which took 126 instead of 26 ms for 100,000 keys [M].
-  Refusing it at the commit would break code that works today.
+- A literal without a key (an integer below -2^63, a `Decimal` between two floats) moves the bound to the next number that has one.
+- A range or an ordering on a field that holds a `Decimal` under its own tag compares in Python, with the literal and the operator as written: 197 instead of 30 ms for 100,000 keys [M].
 
-### 3. Schema evolution
+### 3. Changed classes
 
 - **No row holds a default.**
-  An old record without a field stays out of that field's rows.
-  A query adds the bitmap of that record shape if the default the code has now fits the condition.
-- So a changed default, plain or `default_factory`, needs no rebuild and cannot leave an old answer behind, and a new indexed field needs no scan.
-- The default is asked for once per open and once per snapshot, as today.
-  A factory that gives another value each time, such as `now()`, still differs from what a loaded object shows; the value is stored nowhere, so no index can be right about it before the object is written again.
-- Cost, 300,000 old objects: opening with a changed default 0.03 s instead of 2.5 s for a rebuild, and a count on such a field 14 instead of 4 µs until the objects are written again (load 29) [M].
+  An old record without a field stays out of that field's rows, and a query adds those records if today's default fits the condition.
+  So a changed default needs no rebuild, and a new indexed field needs no scan.
 - The signature of a field covers its markers, the key format and whether it is declared `Decimal`.
   Another signature rebuilds that field; a removed marker drops its rows.
-- Protected classes use the fills of ADR-008 R7, and the read fence is compiled from the same bitmaps.
-- `RenamedFrom` and `Glue` stay for fields without an index until `migrate()`.
+- **Duplicates under a new `Unique`:** the object scanned last holds the key, as today.
+  The others are kept as extra rows of the same field.
+  If the holder is deleted or changes its value, the next one takes the key.
 
-### 4. Stamp, build, upgrade
+### 4. Build
 
 - `meta.ix_tid` is written in every commit and must equal `next_tid`; otherwise all rows are dropped and built again.
-- `FORMAT_VERSION` does not change: 0.10.0 ignores the tables, and its commits leave the stamp behind, so the next new version notices.
-- **`Store.open` builds missing rows** of every class the code knows, so a snapshot finds them.
-  A class whose build fails (a field without a default, mixed `datetime`) does not stop the open; its first use raises, as today.
-- A build collects pairs in temporary tables and lets SQLite sort them, so the rows are appended in key order.
-  It blocks the owner, needs 14 MB of memory [M] and, while it runs, about three times the disk space of the rows [C].
-
-| First open after the upgrade [M] | Today, first use without sidecar | Index rows |
-|---|---|---|
-| cabinet, 1,000,000 objects | 1.2 s (one of its two big classes) | 4.3 s |
-| 7 indexed fields, 300,000 objects | 2.3 s | 4.0 s (first form 7.6 s) |
-| the same, 1,000,000 objects | 8.4 to 9.0 s | 14 to 43 s, 14 s of it CPU; the disk was shared with other work |
-
-- The first `incoming()` took 3.4 s more for the cabinet [M1].
+  `FORMAT_VERSION` does not change: 0.10.0 ignores the tables, and its commits leave the stamp behind.
+- `Store.open` builds missing rows of every class the code knows.
+  The owner's `snapshot()` does the same for classes imported since.
+- **A class that cannot be built stops nobody else.**
+  Whatever goes wrong (values that cannot be indexed, a field without a default, mixed `datetime`, a full disk), its build is rolled back, `index_build_failed` is logged once per open, and the store opens.
+  Other classes and all snapshots work; only the use of that class raises.
 - A build is a write transaction of its own that touches only index tables and takes no TID.
-  It must run the same checks as a commit (`_assert_lease_held` and the TID comparison), so a writer that lost the store cannot build [C].
+  It must pass the same ownership checks as a commit [C].
 
 ### 5. Reads that cannot wait for a build
 
-- `AsyncStore` opens a second connection at its first commit.
-  It starts a read transaction before the write is handed to the IO thread and ends it when the commit is finalized or rolled back; until then every owner read uses it, records included.
-- **A class imported after the open** can have no rows when a snapshot, or a query during an async commit, needs it.
-  That reader builds the rows for itself in a private temporary SQLite file, once per snapshot or commit, and asks the owner to build them at its next commit or `snapshot()`.
-  The same holds for `incoming()` on a snapshot before the store has reverse references.
-- This bounds the memory, not the time: 5 s and 14 MB for a snapshot of the cabinet, against 1.3 s and 194 MB for today's index [M].
-  With the build at open, the same snapshot took 0.01 s and 9 MB.
-- The temporary file goes where SQLite puts such files; a container whose temporary directory is in memory pays for it there [C].
+- During an async commit the owner reads through a second connection that still sees the last commit.
+- A snapshot on another thread, or a query during an async commit, may need rows that are missing.
+  It builds them in a private temporary file and asks the owner to build them at its next `snapshot()` or commit.
+- **The simple way around all of this is to import the model classes before `Store.open`.**
+  Then no reader ever builds.
 
 ### 6. One limit for the process
 
-- **Index cache:** one cache for all stores and snapshots, least recently used out first.
-  It holds four things:
-  - the bitmap of a key
-  - the **result of a range, `contains()` or `startswith()`**, at most 8 per field; a commit adds and removes its own OIDs in them, or drops them if it changes more than 512 keys of the field
-  - the distinct text keys of a field that `contains()` searches, up to a quarter of the limit
-  - the OID of a unique key, once `get()` finds its entity already in memory
-- Two bounds on one field in an `&` are read as one slice.
-- **Charge:** 820 bytes per bitmap plus the size of its key as Python reports it, plus an upper bound from the number of OIDs and blocks, taken again whenever a commit changes the bitmap.
-  12,000 keys of 3,000 non-ASCII characters then took 64 MB at a limit of 64 MB (first form 275 MB) [M].
-- Closing a snapshot costs its own entries, not those of the cache: 0.03 ms with 28,000 entries (first form 0.9 ms) [M].
-- **SQLite page cache:** 256 KB per connection instead of 2 MB.
-  No read or commit got clearly slower on a 74 MB store [M1].
-- **Snapshots:** the views a snapshot keeps must count towards the same limit.
-  Today they are kept until it closes: a residual count over 20,000 objects kept about 11 MB per snapshot [M1].
-- **`query_iter()`** reads until 1 MB of payload is reached, not 8,192 rows, and no longer lists all OIDs first.
-
-### 7. Checking and rebuilding
-
-- `Store.verify()` keeps its meaning and its return value.
-- `Store.verify(indexes=True)` also compares the rows with the records in both directions and returns the affected `(typename, oid)` pairs.
-  It compares one sum of hashes per field, so memory stays flat: 12 s and 3 MB for 1,000,000 objects, against 1.8 s for `verify()` today [M1].
-- `Store.reindex()` drops the rows and builds them again.
-- A CRC failure while reading drops the rows of that class, logs `index_rows_rebuilt` with the reason and builds them again; the records stay the truth.
-
-## What a user can declare
+- One cache for all stores and snapshots, least recently used out first.
+  It holds bitmaps, up to 8 results of ranges and text searches per field, small key lists, and unique keys.
+  A commit updates what it changes in there.
+- Each entry is charged an upper bound of its memory.
+- The SQLite page cache is 256 KB per connection instead of 2 MB; the views a snapshot keeps count towards the limit; `query_iter()` reads until 1 MB of payload.
 
 ```text
 memory limit = base + cache + 1 MB x open stores + 0.5 MB x open snapshots + 20 MB + your own work
 ```
 
-`base` is the process before a store is opened: 22 MB here, about 40 MB with a web app in the spike.
-The 20 MB cover one build at a time.
+`base` is the process before a store is opened.
+Your own work is what no setting limits: entities you hold, results of `query()`, one large commit, `index_bitmaps()`, full-text search; the [spike](SPIKE-index-rows.md#memory) has the list.
 
-| Checked | Formula | Peak |
-|---|---|---|
-| container: 101 stores, 100 snapshots, cache 32 MB, one store with 1,000,000 objects [M1] | 225 MB | 151 MB |
-| container: 21 stores, 20 snapshots, cache 64 MB (half full), the same big store [M1] | 137 MB | 80 MB |
-| 60 stores and snapshots, cache 16 MB, growth without `base` [M] | 126 MB | 34 MB (today 248 MB) |
+### 7. Checking
 
-**Your own work** is not limited by any setting:
+- `Store.verify(indexes=True)` compares the rows with the records in both directions.
+- `Store.reindex()` drops the rows and builds them again.
+- A CRC failure drops the rows of that class, logs `index_rows_rebuilt` and builds them again; the records stay the truth.
 
-- the entities and lists the application holds, and the result of `query()`
-- one commit: about 1 KB per small object on top of the objects, plus its payload, plus blobs that are not a `BlobSource`
-- `index_bitmaps()`, which returns a whole index
-- the bitmaps and OID lists of running queries: up to 8 KB per 65,536 OIDs, or about 40 bytes per listed OID [C]
-- each class that several snapshots build for themselves at the same time (section 5)
-- `[fts]`, `[arrow]` and the delta log
-- up to three times the byte limit of `query_iter()` per running iterator [M1]
+## The price
 
-So the library's share can be declared, but a process that holds a million entities still needs the memory for them.
+Medians at 1,000,000 objects [M], unless marked.
+The machine was shared, so compare only inside a row; a range spans several interleaved runs.
+"7 fields" is a class with 7 indexed fields, "cabinet" one with 2.
 
-## Evidence
-
-**Same answers as today**, the prototype against unchanged main, which rebuilt its index from the records of a copy:
-
-| Check [M] | Result |
-|---|---|
-| the independent check, repeated: random conditions on every read surface, protected classes with three principals, snapshots, `incoming()`, an added set of fields, files written in turn by both versions | 76,000 results, no difference; the first form had 31 in 66,735 |
-| the same with literals and stored values around ±2^63, ±2^64 and beyond, and a stray `Decimal` | 82,000 results, no difference |
-| five code versions on one file: fields added, defaults and factories changed, markers removed and put back | 50,000 results, no difference |
-| 360,000 pairs of keys compared in SQLite and in Python | no difference |
-| 53,000 answers asked again after each commit, from the cache and with an empty cache | no difference; it failed, as it must, with the update of kept results switched off |
-| the existing test suite | 4,862 passed; the 35 others read the old sidecar, the old in-memory layout, the pinned protocol or the count of prior reads |
-| 160 SIGKILLs: before and after COMMIT, in a build, at random moments | no acknowledged commit lost, rows equal the records every time |
-| 0.10.0 and the prototype taking turns on one store, 8 steps | the same answers at each change |
-
-**Defects in today's engine that this found**, each fixable without this ADR:
-
-- **Changed default:** after the default of an added indexed field changed in the code, the sidecar still answered with the old one: `count(grade == "A")` gave 6 while the loaded objects said `"B"`.
-- **Uncommitted reads:** while an `AsyncStore` commit runs, `pluck()` returns values that are not committed, and keeps doing so until a failed write is rolled back.
-- **Leftover keys:** the live index keeps keys that no object has any more, so a range of the wrong type or an `order_by` over a removed `Decimal` NaN raises there and not on a snapshot.
-
-**Indexed reads**, 1,000,000 objects with 7 indexed fields, two of them `SortedIndex`, medians at load 5 to 6 [M]:
-
-| Query | Today | Index rows, new literal | Same literal again |
+| Operation | Today | Index rows | Factor |
 |---|---|---|---|
-| range, half of a `float` field | 77 ms | **200 ms** | 0.02 ms |
-| range, half of a date field, every value distinct | 178 ms | 154 ms | 0.02 ms |
-| range, 1 % window of that field | 318 ms | 3.0 ms | 0.03 ms |
-| `contains()`, 50,000 keys | 20 ms | 18 ms | 0.01 ms |
-| `startswith()`, 50,000 keys | 8.6 ms | 0.10 ms | 0.01 ms |
-| first 10 by date | 11 µs | **30 µs** | the same |
-| 200 by date after offset 20,000 | 11 ms | **18 ms** | the same |
-| one species, all ordered by mass | 157 ms | **440 ms** | the same |
-| commit, new snapshot, one range and one `contains()` | 9.5 s | 0.27 s | the same |
+| insert, one per commit, cabinet | 279 to 509 µs | 677 to 688 µs | 1.4 to 2.4 |
+| **insert, one per commit, 7 fields** | 179 to 754 µs | 757 to 1,678 µs | **2.1 to 5.9**; CPU 3 |
+| import, 5,000 per commit, cabinet, with creating the objects | 13 to 26 µs per object | 22 to 33 µs | 1.3 to 1.6 |
+| **import, 5,000 per commit, 7 fields, the commit alone** | 23 to 34 µs per object | 79 to 125 µs | **3.4 to 4.6**; CPU 3.2 to 3.6 |
+| update of one indexed field, 7 fields | 109 to 620 µs | 215 to 805 µs | 1.2 to 2.6 |
+| update of a field without an index, 7 fields | 147 to 603 µs | 135 to 685 µs | 0.9 to 1.7 |
+| `get`, loading the entity | 16 µs | 21 µs | 1.3 |
+| **`get` of an entity in memory, first time** | 1.1 µs | 6.5 µs | **6** |
+| the same, from the second time on | 1.0 µs | 1.8 µs | 1.8 |
+| `get` of a missing key | 0.7 to 2.0 µs | 3.4 to 4.1 µs | 2 to 5 |
+| new range over half of a field with 45,000 keys, 7 fields | 95 ms | 307 ms | 2.6 [M-] to 3.2 |
+| new 1 % range of a field with only distinct values, 7 fields | 389 ms | 4 ms | 0.01 |
+| commit, new snapshot, one count | 1.4 to 2.3 s | 2 ms | 0.001 |
+| first use, or build after the upgrade, 7 fields | 9 to 17 s, 1.5 GB | 24 to 49 s, 14 MB | about 3 |
+| file size | | | 1.3 cabinet [M-], 1.6 with 7 fields |
 
-- After a commit to that field, a kept result took 0.03 to 0.05 ms.
-- At 300,000 objects a new half range took 2.0 times and a new `contains()` 1.5 times as long as today.
-- Index order is not cached: it would need 8 bytes or more per object for each field and direction.
-- Each kept result makes a commit to its field a few µs slower; with 8 per field on three fields, 275 instead of 219 µs in one run at load 8.
+- **Why inserts cost this much:** a commit writes whole 4 KB pages, and each indexed value lies in another one.
+  An insert with 7 indexed fields writes 15.7 pages, today 3.1 [M].
+  The price therefore grows with the number of indexed fields.
+- **What made it cheaper:** key order and one statement cut the CPU time of an import by about a quarter to a third.
+  A single insert did not get clearly faster; a larger page cache, a later checkpoint and smaller OID blocks did not help enough to keep.
+- **What could halve the price of single inserts:** a log of recent changes in the store file, merged into the rows every few hundred commits.
+  In plain SQL that took 260 to 440 instead of 680 to 1,070 µs per insert on average, with pauses of 0.2 to 0.4 s for each merge [M].
+  It is not part of this ADR, because every read would have to combine log and rows.
 
-**The price**, 1,000,000 cabinet objects, one run each at load 5 to 7 [M]:
+## Changes in behaviour
 
-| Operation | Today | Index rows |
-|---|---|---|
-| `get`, loading the entity | 15 µs | 20 µs |
-| `get` of an entity already in memory | 0.9 µs | 1.6 µs from the second time on (first form 3.9 µs) |
-| `get` of a key that does not exist | 0.7 µs | 3.4 µs |
-| indexed count, cached | 10 µs | 10 µs |
-| load 1,000 rows | 12 ms | 12 ms |
-| commit: plain update | 71 µs | 96 µs |
-| commit: insert | 73 µs | 134 µs |
-| commit: update of an indexed field | 63 µs | 149 µs |
-| import, 5,000 inserts per commit | 12 µs per object | 18 µs per object |
-| commit, new snapshot, one count | 1,430 ms | 0.8 ms |
-
-- **File:** 1.3 times for the cabinet [M1], 1.6 times with 7 indexed fields (125 instead of 79 MB) [M].
-- **Perf gates:** `unique_key_lookup` rises from 56 to 98 (limit 50, which today misses on this machine too), `hydrate_batch` from 31 to 42 (limit 4), and `commit_tput_small` from 14 to 20 (limit 3) [M1 for the last].
-- **`query_iter()`** over 3,000 objects of 100 KB grew by 1 MB, today by 593 MB, at no loss of speed [M].
-
-## Public behaviour and API
-
-Additive, so the API freeze holds:
-
-- `Store.open(cache=...)` and `aopen(cache=...)` take a `dc.Cache(max_bytes=...)`; stores that get the same object share it, and without one all stores share a default of 64 MB.
-- `Store.verify(indexes=True)` and `Store.reindex()`.
+New API, so the freeze holds: `Store.open(cache=...)` and `aopen(cache=...)` with a `dc.Cache(max_bytes=...)` that stores can share (64 MB for the process without one), `Store.verify(indexes=True)`, `Store.reindex()`.
 
 Changed without a new name, for the changelog:
 
-- `cache_index` is accepted and has no effect on SQLite, except that `index.cache` is deleted.
-- Commits get slower and the file larger, as above, and the first open after the upgrade builds the rows.
-- A commit that did not touch the index before can now raise `SchemaMismatchError` or `MixedTemporalIndexError`, because the rows of its class must exist.
-- **`query_iter()` while the loop deletes:** objects that a commit deleted before their step are skipped.
-  Today the same loop raises `DanglingRefError`, but only beyond 8,192 objects.
-  An object of the step already loaded is still yielded, and an object that no longer matches is too, as today.
-- The three defects above disappear.
-- The log event `index_cache_discarded` ends, and `index_rows_rebuilt` is new.
+- **Speed and size** as above.
+  `cache_index` has no effect on SQLite any more, except that `index.cache` is deleted.
+- **A late import blocks once.**
+  If the rows of a class imported after the open are missing, the owner's next `snapshot()` or commit blocks until they are built: 36 to 49 s for 1,000,000 objects with 7 indexed fields.
+  A snapshot on another thread needs 30 s each time until then, today 10 to 12 s and 1.2 to 1.5 GB [M].
+- **Numbers and text in one `SortedIndex` field.**
+  Today the commit that mixes them raises `TypeError` although it is durable; the live store then answers partly, and snapshots and the next start raise `MixedTemporalIndexError` for every query on that class.
+  New: the commit succeeds, and every range or ordering on that field raises `MixedTemporalIndexError`, live and on snapshots, whatever is in the cache.
+  Everything else on that class works, and the error goes away with the last value of one kind.
+  An `order_by` on a mixed plain `Index` still raises `TypeError`.
+- **A literal of the wrong type** raises `TypeError` as long as the field holds any value, never depending on the cache.
+- **`query_iter()` while the loop deletes.**
+  Today objects deleted before their step are still yielded up to 8,192 objects, and beyond that the loop raises `DanglingRefError`.
+  New: they are skipped, unless their step of 1 MB is loaded already.
+- **Duplicates under a new `Unique`.**
+  Today the key finds nothing after its holder left, until the store is opened again, and a further duplicate can be stored meanwhile.
+  New: the next holder is found at once, as on today's snapshots, and the further duplicate raises `UniqueViolationError`.
+- **A commit can raise earlier:** `SchemaMismatchError` or `MixedTemporalIndexError`, because the rows of its class must exist.
+- **Log events:** `unique_index_has_duplicates`, `index_build_failed` and `index_rows_rebuilt` are new, `index_cache_discarded` ends.
+- **Five wrong behaviours of today's engine end**; they are listed in the [spike](SPIKE-index-rows.md#defects-in-todays-engine) and can be fixed without this ADR.
 
-`order_by` on an index with mixed types (numbers and text) keeps raising `TypeError`: the first form returned a result, the corrected one compares the kinds of the keys first.
-
-Storage protocol, internal but pinned by `test_storage_shape_pinned.py`:
-
-- `CommitBatch` gets the index changes.
-- Backend and read view get the reads of rows, and `load_many` a byte limit.
-- The backend gets the build, the private temporary rows, and the start and end of the owner's read transaction.
+Storage protocol, internal but pinned by `test_storage_shape_pinned.py`: `CommitBatch` gets the index changes; backend and read view get the reads of rows; the backend gets the build and the owner's read transaction.
 
 ## Amendments
 
@@ -261,56 +210,16 @@ Nothing below is applied yet; the text replaces what stands there when this ADR 
 
 ADR-004 point 3 ("In-memory first") then describes the memory backend only.
 
-## Reading from other processes
-
-Not part of this ADR; it should get its own, for a public read-only open, rows that do not fit the reader's code, WAL growth and who sends writes to the owner.
-The rows make it cheap: three other processes took 9,900 snapshots of a 1,000,000-object store while the writer made 4,900 commits; none was torn, and opening one plus five counts took 4.4 ms [M1].
-
-## Tests and guarantees before a release
-
-By [PROVING.md](PROVING.md), with the removal check for each place that enforces it:
-
-| Guarantee | Critical | Checks |
-|---|---|---|
-| **INV-11** Index rows equal the records after every commit, crash, rebuild and version change | yes | property: random histories, then `verify(indexes=True)`; SIGKILL before and after COMMIT and in a build; a store file written by 0.10.0 |
-| **INV-11b** Every read surface answers like the memory backend | yes | the query oracle, extended by all key types, literals beyond ±2^63, several code versions of one class, and the same question after each commit |
-| **KEY-1** Equal keys give equal SQL values, and order is kept | yes | exhaustive over a list of edge values and literals without a key, property over the rest |
-| **ISO-1** An owner read during a commit sees the last commit only, also when that commit fails | yes | a commit held before COMMIT, after COMMIT, and failed |
-| **MEM-1** The cache never holds more than its limit | no | fitness by charged bytes, with long non-ASCII keys, growth by commits, and a snapshot of a class without rows; a nightly container run against the formula |
-
-- INV-10 also needs a check that a writer that lost the store cannot build rows.
-- The perf gates need new limits for `unique_key_lookup` and the commit gates, set by the owner.
-- The test for the spec rule "an unwatched commit reads no prior payloads" changes on purpose.
-
-## Order of work
-
-1. Fix the changed default in the sidecar and the leftover keys, and give `query_iter()` its byte limit.
-2. The owner's read transaction for `AsyncStore`, which fixes the uncommitted reads.
-3. The key format as a pure module, with KEY-1.
-4. Tables, build and commit write, with `verify(indexes=True)`; reads still use memory, so the whole suite checks the rows without depending on them.
-5. The cache with bitmaps and unique keys; the live store reads the rows, and the sidecar goes (kept results and `contains()` keys in a PR of their own).
-6. Snapshots read the rows, build missing ones in a private file, and count their views towards the limit.
-7. Reverse references.
-8. `dc.Cache`, `reindex()`, the formula and the upgrade in the user docs, the guarantees and the amendments.
-
-Steps 4 to 8 belong in one release: step 4 alone costs commit time and saves nothing.
-The index carry-forward of #105 is not needed for SQLite if this is accepted.
-
 ## Alternatives
 
 - **Keep the sidecar and load single keys from it:** a commit would still need the last values of every object in memory, or the read this ADR adds, and the file is only current after a clean close.
 - **Rows in a second SQLite file:** SQLite commits two attached files in WAL mode one by one, so a crash can separate them [C].
 - **One cache per store:** 200 stores with 16 MB each could take 3.2 GB [C].
-- **Store the defaults and rebuild when they change:** two factories cannot be compared reliably, and rebuilding such classes at every open costs a full scan each time.
-- **Unique keys in SQLite, the rest in memory:** the last values per object stay, and with them the growth.
+- **Store the defaults and rebuild when they change:** two factories cannot be compared reliably, and rebuilding costs a full scan.
+- **Unique keys in SQLite, the rest in memory:** the last values per object stay in memory, and with them the growth.
 
-## Not tested
+## Not built or not tested
 
 - Decided here but not built: snapshot views under the limit, the CRC in the rows, `reindex()`, and the ownership checks around a build.
-- The container runs, `verify(indexes=True)` and the readers in other processes were not repeated with the corrected form.
-- Commit times of the corrected and the first form: no clear difference, but the machine was too busy to exclude 10 %.
-- Followers with a SQLite replica: their catch-up writes no rows, so every `sync()` rebuilds them [C].
-- A build of many gigabytes, a full disk during a build, and power loss.
-- x86, network volumes, Windows, and free-threaded Python.
-- `durability="commit"` in this prototype.
-- A store with `[fts]`, `[arrow]` or the delta log attached, beyond the existing tests.
+- Not tested: power loss, a really full disk (a page limit stood in for it), `durability="commit"`, x86, network volumes, Windows, free-threaded Python, and a build of many gigabytes.
+- Followers with a SQLite replica write no rows while they catch up, so every `sync()` rebuilds them [C].
