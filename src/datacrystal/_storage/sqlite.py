@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import sqlite3
 import sys
 import zlib
@@ -231,6 +232,25 @@ def _open_blob_stream(
         raise
 
 
+class _Connection(sqlite3.Connection):
+    """A connection that leaves the WAL alone unless the process that opened it closes it.
+
+    SQLite checkpoints and removes the WAL when a connection ends; a forked child that closes or
+    drops its copy would do so under the next owner of the store. ``check_same_thread=False``:
+    commits run on the IO thread and snapshots on any; CPython's sqlite3 is serialized.
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path, isolation_level=None, check_same_thread=False)
+        self.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        self._opened_by = os.getpid()
+
+    def close(self) -> None:
+        if os.getpid() == self._opened_by:
+            self.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        super().close()
+
+
 class SqliteReadView:
     """A pinned WAL read transaction over its own connection (ADR-002).
 
@@ -241,10 +261,8 @@ class SqliteReadView:
     """
 
     def __init__(self, path: Path) -> None:
-        # check_same_thread=False: a snapshot may be handed to a thread pool;
-        # CPython's sqlite3 is serialized, and this connection never writes
-        # (query_only is enforced below, belt and braces over discipline).
-        self._conn = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self._conn: sqlite3.Connection = _Connection(path)
+        # This connection never writes: belt and braces over discipline.
         self._conn.execute("PRAGMA query_only=ON")
         # query_only does not stop a checkpoint: a view closed after its store runs the last one.
         self._conn.execute("PRAGMA checkpoint_fullfsync=ON")
@@ -286,12 +304,10 @@ class SqliteBackend:
                 f"durability must be 'commit', 'interval' or 'never', got {durability!r}"
             )
         self._path = Path(path)
-        # check_same_thread=False: commit P2 applies batches from the store's
-        # single IO worker thread while the owner thread keeps reading
-        # (ADR-001 three-phase commit). CPython's sqlite3 is serialized
-        # (threadsafety 3), so interleaved calls are safe; the engine never
-        # issues concurrent *writes* (single IO worker + owner confinement).
-        self._conn = sqlite3.connect(self._path, isolation_level=None, check_same_thread=False)
+        # Commit P2 applies batches from the store's single IO worker thread while the owner thread
+        # keeps reading (ADR-001 three-phase commit): interleaved calls are safe, and the engine
+        # never issues concurrent *writes* (single IO worker + owner confinement).
+        self._conn: sqlite3.Connection = _Connection(self._path)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA checkpoint_fullfsync=ON")  # the platforms without it ignore it
         if durability == "commit":

@@ -164,6 +164,7 @@ type _RefEntries = list[tuple[int, set[int]]]  # (referrer oid, {target oids}) �
 # a pre-protection lineage cid — the R7 legacy fill, ADR-008).
 _PERM_POS_UNSET: Any = object()
 
+_CLOSED = "this store has been closed (a forked child has to open its own)"
 _THREAD_RECIPE = (
     "live entities and their store are confined to the thread that opened the "
     "store (ADR-001); send work to the owner via store.submit(fn) — the owner "
@@ -301,6 +302,8 @@ class Store:
         self._lock = lock
         self._owner = threading.get_ident()
         self._closed = False
+        if lock is not None:
+            lock.on_fork = self._leave_to_the_parent
         self._superseded = False  # another writer committed: final, even once discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
@@ -520,7 +523,7 @@ class Store:
             self._restore_prestamp_labels(oid, new_entity)
         self._refresh_from_backend()
         # A TID this store never allocated is another writer's: adopting its sequence would let
-        # this one commit without the lease (invariant 10). A follower never commits locally.
+        # this one commit without the lock (invariant 10). A follower never commits locally.
         if self._alloc.tid_watermark > first_unallocated_tid:
             self._superseded = True
         return self._last_tid
@@ -644,7 +647,7 @@ class Store:
              principal: Principal | None = None) -> Store:
         """Open (creating if needed) the store directory at ``path``.
 
-        The directory holds ``data.sqlite`` and the lease ``used.lock`` (``StoreLockedError``).
+        The directory holds ``data.sqlite`` and the lock ``used.lock`` (``StoreLockedError``).
         ``durability`` is the fsync triad: ``"commit"``, ``"interval"`` (default), ``"never"``.
         ``debug`` fingerprints live entities per commit; ``strict_deletes`` is the ADR-003 check.
         ``cache_index`` writes the index sidecar (ADR-005); ``lazy_timeout`` demotes idle handles.
@@ -655,7 +658,7 @@ class Store:
         from datacrystal._storage.lock import LeaseLock  # sqlite3/locking stay lazy
         from datacrystal._storage.sqlite import SqliteBackend
 
-        directory = Path(path)
+        directory = Path(path).absolute()  # a later chdir must not move the store
         directory.mkdir(parents=True, exist_ok=True)
         lock = LeaseLock(directory / "used.lock", ttl=lock_ttl)
         lock.acquire()
@@ -735,6 +738,14 @@ class Store:
         self._backend.close()
         if self._lock is not None:
             self._lock.release()
+
+    def _leave_to_the_parent(self) -> None:
+        """In a forked child, count as closed without touching SQLite.
+
+        SQLite forbids using a connection across a fork, reads included: a child that outlived its
+        parent removed the WAL under the next owner, whose acknowledged commits were lost.
+        """
+        self._closed = True
 
     def _is_at_the_durable_watermark(self) -> bool:
         """Report whether no other writer committed since; a stale cache would replace its own."""
@@ -1105,8 +1116,8 @@ class Store:
     def _assert_lease_held(self) -> None:
         if self._superseded or (self._lock is not None and self._lock.lost):
             raise LeaseLostError(
-                "this process lost the single-writer lease (paused too long?); "
-                "another process may own the store now — refusing to write"
+                "this process no longer owns the store (another writer committed, or used.lock was "
+                "removed or replaced) — refusing to write; close the store and open it again"
             )
 
     def _validate_before_tid(
@@ -1640,7 +1651,7 @@ class Store:
         Raises ``StoreClosedError`` if the store is closed.
         """
         if self._closed:
-            raise StoreClosedError("this store has been closed")
+            raise StoreClosedError(_CLOSED)
         future: Future[Any] = Future()
         if threading.get_ident() == self._owner:
             self._execute_submission(fn, future)  # owner: run inline, same rules
@@ -1765,7 +1776,7 @@ class Store:
         # Deliberately NOT _enter(): no owner guard, no piggyback work.
         # The read view isolates itself from the live engine entirely.
         if self._closed:
-            raise StoreClosedError("this store has been closed")
+            raise StoreClosedError(_CLOSED)
         bound = principal if principal is not None else self.principal
         core = _SnapshotCore(self._backend.read_view(), self._unseen_types)
         return Snapshot(core, bound)
@@ -2336,7 +2347,7 @@ class Store:
 
     def _guard(self) -> None:
         if self._closed:
-            raise StoreClosedError("this store has been closed")
+            raise StoreClosedError(_CLOSED)
         if threading.get_ident() != self._owner:
             raise WrongThreadError(_THREAD_RECIPE)
 
@@ -2357,7 +2368,7 @@ class Store:
         if threading.get_ident() != self._owner:
             raise WrongThreadError(_THREAD_RECIPE)
         if self._closed:
-            raise StoreClosedError("this store has been closed")
+            raise StoreClosedError(_CLOSED)
         set_state(obj, STATE_DIRTY)
         oid = oid_of(obj)
         assert oid is not None  # CLEAN implies stamped

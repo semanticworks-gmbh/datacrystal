@@ -20,7 +20,7 @@ from collections import Counter
 from typing import Annotated
 
 import datacrystal as dc
-from tests.integration._crash_support import ack, emit_report, open_store_when_lease_is_stale
+from tests.integration._crash_support import ack, emit_report
 
 
 @dc.entity
@@ -59,14 +59,14 @@ def write(path: str) -> None:
 def verify(path: str) -> None:
     """Reopen the killed store with and without the stale cache and report what each answers."""
     # Authoritative truth: reopen WITHOUT the cache (rebuild from records).
-    ref = open_store_when_lease_is_stale(path)
+    ref = dc.Store.open(path, cache_index=False)
     ref_count = ref.count(Row)
     ref_keys = sorted(r.key for r in ref.query(Row))
     ref.close()
 
     # Reopen WITH the now-stale cache: must be byte-identical in its answers and
     # must hydrate every row (a resurrected/dropped OID would raise here).
-    s = open_store_when_lease_is_stale(path, cache_index=True)
+    s = dc.Store.open(path, cache_index=True)
     counts = Counter(r.batch for r in s.query(Row))
     cache_count = s.count(Row)
     cache_keys = sorted(r.key for r in s.query(Row))

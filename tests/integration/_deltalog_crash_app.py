@@ -19,7 +19,7 @@ from typing import Annotated
 import datacrystal as dc
 from datacrystal.contract.applier import ReferenceApplier
 from datacrystal.deltalog import DeltaLog
-from tests.integration._crash_support import ack, emit_report, open_store_when_lease_is_stale
+from tests.integration._crash_support import ack, emit_report
 
 ROWS_PER_BATCH = 5
 
@@ -64,7 +64,7 @@ def verify(path: str) -> None:
 
     # The log can only trail the store (deltas are delivered post-durability),
     # never lead it — reopening the store proves it never invented history.
-    store = open_store_when_lease_is_stale(f"{path}/store")
+    store = dc.Store.open(f"{path}/store", cache_index=False)
     store_last_tid = store.last_tid
     store.close()
     emit_report(

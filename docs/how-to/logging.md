@@ -44,14 +44,14 @@ directory = Path(tempfile.mkdtemp()) / "cabinet.store"
 directory.mkdir()
 (directory / "used.lock").write_text(json.dumps({"pid": 1, "token": "gone", "ts": 1000.0}))
 
-with dc.Store.open(directory, lock_ttl=0.5):
+with dc.Store.open(directory):
     pass
 ```
 
 The script prints one JSON line with the event as `event`, the level as `level` and every field of the record beside them:
 
 ```json
-{"event": "stale_lease_reclaimed", "level": "warning", "reason": "ttl_expired", "lease_ttl_seconds": 0.5, "timestamp": "2026-10-22T13:39:49.416241Z"}
+{"event": "stale_lease_reclaimed", "level": "warning", "reason": "ttl_expired", "timestamp": "2026-10-22T13:39:49.416241Z"}
 ```
 
 `ExtraAdder` is what lifts the record's `extra` fields into the structlog event dict; without it only the message appears.

@@ -1,14 +1,12 @@
 """The commit fence (invariant 10): of two writers on one store, only one commits a TID.
 
-Each test holds a stale writer whose lease expired and a taker that opened the store after it.
-The lease refresh interval is 200 seconds, so no refresher notices the takeover during a test:
-only the durable commit itself can refuse.
+Each test holds a stale writer and a taker that opened the store after it, as if no lock file had
+kept them apart: only the durable commit itself can refuse.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Callable, Iterator
 from contextlib import closing
 from pathlib import Path
@@ -24,7 +22,6 @@ from datacrystal.testing import CountingConsumer
 from tests.conftest import Mineral
 
 WriterOpener = Callable[[], dc.Store]
-LOCK_TTL_SECONDS = 600.0
 
 
 class _RefusesTheFirstBatch(MemoryBackend):
@@ -49,17 +46,15 @@ class _Takeover(NamedTuple):
     taker: dc.Store
 
 
-def _expire_lease(directory: Path) -> None:
-    """Age the lock file past its ttl, as a holder paused for hours leaves it."""
-    lock_file = directory / "used.lock"
-    if lock_file.exists():
-        holder = json.loads(lock_file.read_text())
-        lock_file.write_text(json.dumps({**holder, "ts": holder["ts"] - 10 * LOCK_TTL_SECONDS}))
+def _open_without_the_lock(directory: Path) -> dc.Store:
+    directory.mkdir(exist_ok=True)
+    return dc.Store._from_backend(SqliteBackend(directory / "data.sqlite"))
 
 
-def _open_over_expired_lease(directory: Path) -> dc.Store:
-    _expire_lease(directory)
-    return dc.Store.open(directory, lock_ttl=LOCK_TTL_SECONDS)
+def _open_past_the_lock(directory: Path) -> dc.Store:
+    """Open a store that may be open already, as after someone removed its lock file."""
+    (directory / "used.lock").unlink(missing_ok=True)
+    return dc.Store.open(directory)
 
 
 def _take_over(open_writer: WriterOpener) -> _Takeover:
@@ -84,7 +79,7 @@ async def _as_async(store: dc.Store) -> dc.AsyncStore:
 
 @pytest.fixture(params=["memory", "sqlite"])
 def open_writer(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[WriterOpener]:
-    """Yield an opener of one more writer on the same store; the lease never stands in its way."""
+    """Yield an opener of one more writer on the same store; no lock stands in its way."""
     backend = MemoryBackend()
     opened: list[dc.Store] = []
 
@@ -92,7 +87,7 @@ def open_writer(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Writ
         store = (
             dc.Store._from_backend(backend)
             if request.param == "memory"
-            else _open_over_expired_lease(tmp_path / "s")
+            else _open_without_the_lock(tmp_path / "s")
         )
         opened.append(store)
         return store
@@ -136,7 +131,7 @@ def runner() -> Iterator[asyncio.Runner]:
 @pytest.fixture
 def disk_takeover(tmp_path: Path) -> Iterator[_Takeover]:
     """Yield a takeover on disk; both writers built an index, the taker committed TID 2."""
-    writers = _take_over(lambda: _open_over_expired_lease(tmp_path / "s"))
+    writers = _take_over(lambda: _open_past_the_lock(tmp_path / "s"))
     writers.stale.get(Mineral, qid="Q1")
     writers.taker.get(Mineral, qid="Q1")
     _commit_rename(writers.taker, "written by the taker")
@@ -146,7 +141,7 @@ def disk_takeover(tmp_path: Path) -> Iterator[_Takeover]:
 
 
 @pytest.mark.guarantee("INV-10")
-def test_commit_behind_a_new_writer_is_refused_before_the_lease_notices(
+def test_commit_behind_a_new_writer_is_refused_without_the_lock(
     superseded: _Takeover,
 ) -> None:
     """Given a stale writer at TID 1 and a taker that committed TID 2
@@ -291,7 +286,7 @@ def test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_wri
     Given a stale writer that discarded after the taker committed, before any refusal
     When it commits a new mineral
     Then the commit raises LeaseLostError
-    And the taker, which holds the lease, commits TID 3
+    And the taker commits TID 3
     """
     superseded.stale.discard()
     superseded.stale.store(Mineral(qid="Q3", name="beryl"))
@@ -340,7 +335,7 @@ def test_closing_a_stale_writer_keeps_the_index_cache_of_the_new_one(
     disk_takeover: _Takeover, tmp_path: Path
 ) -> None:
     """Given a taker that closed and left its index cache, and a stale writer with an index
-    When the stale writer closes without having noticed the takeover
+    When the stale writer closes without having tried to commit
     Then the cache file is unchanged
     """
     disk_takeover.taker.close()

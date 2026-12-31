@@ -84,11 +84,26 @@ hatch, not a session rewrite.
 
 - **Commit pipeline.** P1 captures, encodes, flips the captured set back to CLEAN and re-arms the hooks, all await-free on the owner, so a write racing P2 re-dirties and lands in the next commit. P2 applies the batch (bytes only) on the store's single IO worker thread. P3 finalizes indexes and the watermark on the owner. A failed P2 compensates: captured entities return to their buffers unless a racing write already re-buffered them, and the TID is reused, so a rejected commit leaves the sequence gapless. The sync `commit()` blocks until P3; the `aopen()` commit awaits P2 so the loop stays free.
 - **Write model.** `store.store(obj)` registers an object graph; mutating a CLEAN entity buffers it through the one-shot hook; in-place mutation of a list or dict field buffers its owner through the owner-bound persistent containers; nothing touches storage until `commit()`.
-- **Commit fence**: The lease notices a takeover only at its next refresh, so a writer resumed after a long pause can reach P2 first.
+- **Commit fence**: The lock file keeps a second writer out only where it does its work: not after someone removed it, not on a file system without shared locks.
   Both backends therefore compare the batch's TID with the persisted `next_tid` inside the atomic apply and refuse any other than the next one with `LeaseLostError` (`_storage/fence.py`); the storage protocol is unchanged.
   A refusal is final for that `Store`.
   `discard()` re-reads the TID sequence, which would let a stale writer pass the comparison, so it applies the same rule: if the store holds a TID this `Store` never allocated, another writer committed and every later commit is refused.
 - **Interrupted P2**: Ctrl-C or a cancelled task ends the owner's wait, not the apply on the IO thread.
   The commit waits for the outcome through any number of interrupts, finalizes a durable batch or rolls a failed one back, and then raises the interrupt: rolling a durable batch back would reuse its TID, and the fence would refuse every retry.
-- **Submit pump.** The owner runs pending `submit` closures whenever it next calls into the store, or explicitly via `run_pending`; under `aopen()` the loop is woken instead. The pump piggybacks on owner API calls that may sit inside an `acting_as` scope, so queued work always runs as the ambient principal and never inherits a scoped identity (epic #168 W1); a closure that should act as someone opens its own `acting_as`.
-- **Lock file.** The directory lock is a port of EclipseStore's `StorageLockFileManager` idea: `uvicorn --workers 4` silently corrupting a store is the most foreseeable user error, and docs alone do not prevent it.
+- **Submit pump**: The owner runs pending `submit` closures whenever it next calls into the store, or explicitly via `run_pending`; under `aopen()` the loop is woken instead.
+  The pump piggybacks on owner API calls that may sit inside an `acting_as` scope, so queued work always runs as the ambient principal and never inherits a scoped identity (epic #168 W1); a closure that should act as someone opens its own `acting_as`.
+- **Lock file**: The directory lock is a port of EclipseStore's `StorageLockFileManager` idea: `uvicorn --workers 4` silently corrupting a store is the most foreseeable user error, and docs alone do not prevent it.
+  Since 2026-12-31 it is a kernel lock (`flock`; `msvcrt.locking` on Windows, never tested there) on `used.lock` instead of a heartbeat that others judged by its age.
+  With the heartbeat, several processes that found the same dead lock could all take it over, a dead but unreaped writer looked alive, and a container restarted with the same hostname and pid waited 20 s for its own old timestamp.
+  - **The promise that changed:** a paused owner is no longer replaced after `2 * lock_ttl`; it keeps the store until it resumes or is killed, so whoever supervises the process has to kill a hung one.
+    In return no writer ever resumes into a store that another one took over.
+  - **The file is never removed:** a lock on a removed file excludes no one, so a clean close empties `used.lock` and leaves it.
+    If somebody removes or replaces it, the commit notices that the path no longer names the locked file and raises `LeaseLostError`; that check is one `stat` per commit.
+  - **Fork:** a child inherits the lock with the open file, which would keep the store locked after the parent died and let two processes commit.
+    An `os.register_at_fork` hook therefore closes the file in the child and marks the inherited store closed: the parent keeps the lock, and every use in the child raises `StoreClosedError`.
+    Refusing in the child was chosen over releasing in the parent, because the parent is the one with the live IO thread, and SQLite forbids using its connection across a fork.
+    Reads are refused too: a child that outlived its parent and read, closed or merely dropped the connection made SQLite remove the WAL under the next owner, and commits that owner had acknowledged were lost.
+    For the same reason a connection checkpoints on its end only when the process that opened it closes it (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`).
+  - **Mixed versions:** datacrystal up to 0.10.0 takes no kernel lock, so a new version refuses a lock file whose timestamp is younger than `2 * lock_ttl` (the only use left for that parameter), and writes a timestamp in the year 9999 that an old version never sees expire.
+    A clean close empties the file, which every version reads as free.
+    After a new version was killed, an old one on the same host opens the store once the pid is gone; on another host it refuses until someone deletes `used.lock`, because staying locked is the safe side of that doubt.

@@ -32,15 +32,16 @@ def test_sqlite_newer_store_is_refused_naming_both_versions(tmp_path: Path) -> N
         dc.Store.open(tmp_path / "s")
 
 
-def test_refused_sqlite_open_leaves_no_lease_behind(tmp_path: Path) -> None:
+def test_refused_sqlite_open_does_not_keep_the_store_locked(tmp_path: Path) -> None:
     """Given a SQLite store stamped with format version 99
-    When opening it is refused
-    Then the store directory holds no used.lock
+    When opening it is refused twice
+    Then the second open raises NewerStoreError too, not StoreLockedError
     """
     dc.Store.open(tmp_path / "s").close()
     _stamp_sqlite_format_version(tmp_path / "s", "99")
     with pytest.raises(dc.NewerStoreError):
         dc.Store.open(tmp_path / "s")
 
-    assert not (tmp_path / "s" / "used.lock").exists()
+    with pytest.raises(dc.NewerStoreError):
+        dc.Store.open(tmp_path / "s")
 

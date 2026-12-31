@@ -90,7 +90,7 @@ shebangs — `rm -rf .venv && uv sync`.
 | `_registry.py` | WeakValueDictionary OID → live entity (the identity contract). |
 | `_lazy.py` | explicit `Lazy[T]` handles — the only deferred-loading mechanism; `BlobHandle`. |
 | `_ids.py` | partitioned 64-bit OID/CID/TID space; `FORMAT_VERSION`. |
-| `_storage/` | storage protocol (`boot/load_many/scan_type/apply/read_view` — growth needs an ADR) + SQLite-blob backend + memory fake + lease lock. |
+| `_storage/` | storage protocol (`boot/load_many/scan_type/apply/read_view` — growth needs an ADR) + SQLite-blob backend + memory fake + the kernel lock on `used.lock`. |
 | `fts.py` | `datacrystal[fts]` (imports snowballstemmer — never from core): FTS5 sidecar; fold/stem symmetry BY CONSTRUCTION; protected classes post-filtered through a snapshot. |
 | `arrow.py` | `datacrystal[arrow]` (imports pyarrow — never from core): parquet mirrors; LSM segments + atomic manifest; total type-promotion lattice; one owner per mirror dir. |
 | `deltalog.py` | retained delta log (CORE, no extra): a `DeltaConsumer` appending COMMIT-DELTA-v2 frames behind an fsync-ordered manifest; `replay()` = time-travel; the engine still never retains. |
@@ -117,7 +117,7 @@ To check whether something always holds, follow [`docs/design/PROVING.md`](docs/
    decode by NAME through their own persisted shape; missing fields fill from dataclass defaults,
    removed fields are ignored; no default → loud `SchemaMismatchError`. Old records are never rewritten.
 9. Format honesty: opening a newer store raises `NewerStoreError`; on-disk migrations are idempotent.
-10. One writer per store (lease lock); a lost lease refuses to write (`LeaseLostError`).
+10. One writer per store (kernel lock on `used.lock`); a writer that no longer owns it refuses to write (`LeaseLostError`).
 11. Indexes are rebuildable derived data; they may be cached on disk (watermark-stamped, rebuilt on
     mismatch, never the source of truth — ADR-005), but never inside the commit txn.
 12. Fitness/perf gates are same-run ratios, operation counts, or byte counts — never absolute wall-clock.

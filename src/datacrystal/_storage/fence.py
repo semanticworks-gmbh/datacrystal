@@ -1,7 +1,8 @@
 """The commit fence both backends run inside their atomic apply (invariant 10).
 
-The lease only notices a takeover at its next refresh, so a writer resumed after a long pause can
-reach ``apply`` before that. The persisted ``next_tid`` is the state both writers share.
+The lock file keeps a second writer out, but not where it was removed, where a datacrystal up to
+0.10.0 ignores it, or on a file system without locks. The persisted ``next_tid`` is the state both
+writers share.
 """
 
 from __future__ import annotations

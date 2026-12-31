@@ -20,9 +20,8 @@ uv run python examples/federation/coordinator.py                      # :8848, t
 uv run python examples/federation/coordinator.py --port 9000 --interval 5 --path /tmp/coord
 ```
 
-Stop it with Ctrl-C — a clean shutdown releases the single-writer lease, so an immediate restart on
-the same `--path` reclaims it at once. (Needs `datacrystal[web]` + an ASGI server, `pip install
-uvicorn`.)
+Stop it with Ctrl-C; an immediate restart on the same `--path` works, also after a `kill -9`.
+It needs `datacrystal[web]` and an ASGI server (`pip install uvicorn`).
 
 ## Terminal 2 — a follower
 

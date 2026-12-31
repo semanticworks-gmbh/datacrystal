@@ -1,11 +1,10 @@
-"""Single-writer lease lock file (ROADMAP item 2).
+"""The single-writer lock of a store directory (ROADMAP item 2, invariant 10).
 
-``used.lock`` holds ``{pid, token, ts}``; a daemon thread refreshes ``ts``.
-A fresh lock makes a second opener fail with ``StoreLockedError``; a stale lock is taken over.
-A refresher that finds another owner flags the lease lost, so the next commit raises
-``LeaseLostError``; ``fence.py`` refuses a commit before that refresh.
-Why a lock at all: ADR-001, "Implementation notes".
-TTL and clock are injectable, so the lock suite needs no real-time sleeps (fitness function #8).
+The kernel holds the lock on the open file ``used.lock`` and frees it when the owner dies, however
+it dies; a paused owner keeps it. Nobody unlinks the file: a lock on a removed file excludes no one.
+Its content names the holder and speaks to datacrystal up to 0.10.0, whose lock is a timestamp in
+the same file; ``ttl`` and ``clock`` only serve to judge that timestamp.
+Reasons and limits: ADR-001, "Implementation notes"; the commit itself is guarded by ``fence.py``.
 """
 
 from __future__ import annotations
@@ -14,18 +13,49 @@ import json
 import logging
 import os
 import socket
-import threading
+import sys
 import time
-import uuid
 from collections.abc import Callable
+from io import FileIO
 from pathlib import Path
 from typing import cast
+from weakref import WeakSet
 
 from datacrystal._errors import StoreLockedError
 
-LOCK_FILENAME = "used.lock"
-
 logger = logging.getLogger(__name__)
+
+_KERNEL_TOKEN = "kernel-lock"
+# Up to 0.10.0 an opener takes over a lock whose timestamp is old: this one never is (year 9999).
+_NEVER_EXPIRES = 253_402_300_799
+
+if sys.platform == "win32":
+    import msvcrt
+
+    _LOCKED_BYTE = 1 << 30  # far behind the content, which a locked byte would make unreadable
+
+    def _try_lock(file: FileIO) -> bool:
+        file.seek(_LOCKED_BYTE)
+        try:
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        except PermissionError:
+            return False
+        return True
+
+    def _unlock(file: FileIO) -> None:
+        """Do nothing: closing the file is enough where no process forks."""
+else:
+    import fcntl
+
+    def _try_lock(file: FileIO) -> bool:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _unlock(file: FileIO) -> None:
+        fcntl.flock(file, fcntl.LOCK_UN)
 
 
 class LeaseLock:
@@ -34,115 +64,94 @@ class LeaseLock:
         self._path = path
         self._ttl = ttl
         self._clock = clock
-        self._token = uuid.uuid4().hex
-        self._stop = threading.Event()
-        self._lost = threading.Event()
-        self._thread: threading.Thread | None = None
+        self._file: FileIO | None = None
+        self.on_fork: Callable[[], None] = lambda: None  # runs in a forked child, for the owner
+        _LOCKS.add(self)
 
     @property
     def lost(self) -> bool:
-        return self._lost.is_set()
+        """Whether another process can own the store: the file is closed, removed or replaced."""
+        if self._file is None:
+            return True
+        try:
+            return not os.path.samestat(os.fstat(self._file.fileno()), self._path.stat())
+        except OSError:
+            return True
 
     def acquire(self) -> None:
-        while True:
-            try:
-                fd = os.open(self._path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                holder = self._read()
-                reason = "unreadable" if holder is None else self._stale_reason(holder)
-                if holder is not None and reason is None:
-                    raise StoreLockedError(
-                        f"store is in use by pid {holder.get('pid', '?')} "
-                        f"(lock file {self._path}); datacrystal is single-writer — "
-                        "run one process per store, or see SCALING.md for "
-                        "multi-process recipes"
-                    ) from None
-                # Stale (holder died or never refreshed): take it over.
-                try:
-                    os.unlink(self._path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    logger.warning("stale_lease_reclaimed", extra={
-                        "reason": reason, "lease_ttl_seconds": self._ttl})
-                continue
-            with os.fdopen(fd, "w") as f:
-                f.write(self._payload())
-            break
-        self._thread = threading.Thread(
-            target=self._refresh_loop, name="datacrystal-lease", daemon=True
-        )
-        self._thread.start()
+        """Take the lock, or raise ``StoreLockedError`` while another owner is alive."""
+        while self.lost:  # again if a datacrystal up to 0.10.0 replaced the file meanwhile
+            self._free()
+            # Unbuffered: the fork hook would wait forever for a buffer another thread was using.
+            self._file = self._path.open("a+b", buffering=0)
+            self._claim(self._file)
 
     def release(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=self._ttl)
-            self._thread = None
-        if not self._lost.is_set():
-            try:
-                holder = self._read()
-                if holder is not None and holder.get("token") == self._token:
-                    os.unlink(self._path)
-            except OSError:
-                pass
+        """Free the lock; the emptied file tells every version that the owner closed cleanly."""
+        if self._file is not None:
+            self._file.truncate(0)
+            self._free()
 
-    # -- internals ----------------------------------------------------------
+    def _free(self) -> None:
+        """Unlock, then close: a subprocess between fork and exec still has the file open."""
+        if self._file is not None:
+            _unlock(self._file)
+            self.close()
 
-    def _payload(self) -> str:
-        return json.dumps(
-            {"pid": os.getpid(), "token": self._token, "ts": self._clock(),
-             "host": socket.gethostname()}
-        )
+    def close(self) -> None:
+        """Close the file without unlocking it: in a forked child the lock is the parent's."""
+        if self._file is not None:
+            self._file.close()
+            self._file = None
 
-    def _read(self) -> dict[str, object] | None:
-        try:
-            data = json.loads(self._path.read_text())
-        except (OSError, ValueError):
-            return None
-        if isinstance(data, dict):
-            return cast("dict[str, object]", data)
-        return None
+    def _claim(self, file: FileIO) -> None:
+        locked = _try_lock(file)
+        holder = _read_holder(file)
+        if not locked or self._is_live_heartbeat(holder):
+            self._free()
+            raise StoreLockedError(
+                f"store is in use by pid {holder.get('pid', '?')} on host "
+                f"{holder.get('host', '?')} (lock file {self._path}); datacrystal is "
+                "single-writer — run one process per store, or see SCALING.md for "
+                "multi-process recipes"
+            )
+        if holder:
+            logger.warning("stale_lease_reclaimed", extra={
+                "reason": "holder_process_gone" if _is_kernel_locked(holder) else "ttl_expired"})
+        file.truncate(0)
+        file.write(json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                               "token": _KERNEL_TOKEN, "ts": _NEVER_EXPIRES}).encode())
 
-    def _stale_reason(self, holder: dict[str, object]) -> str | None:
-        """Return why the lock is stale (a reason code), or None while its holder is alive."""
+    def _is_live_heartbeat(self, holder: dict[str, object]) -> bool:
+        """Whether a datacrystal up to 0.10.0, which takes no kernel lock, still refreshes it."""
         ts = holder.get("ts")
-        if not isinstance(ts, (int, float)):
-            return "unreadable"  # unreadable/corrupt lock counts as stale
-        if (self._clock() - ts) > (self._ttl * 2):
-            return "ttl_expired"  # the refresher stopped long enough ago: holder is gone
-        # A same-host holder whose pid is gone is stale at once — a crashed or
-        # -9'd writer must not lock the store for the whole ~2*ttl window before a
-        # restart can reclaim it. Only probed when the lock was taken on THIS host
-        # (a pre-host lock file, or one from another host/NFS, falls back to the
-        # ttl rule above — we can't meaningfully probe a foreign pid).
-        return "holder_process_gone" if self._holder_pid_is_dead(holder) else None
+        return (not _is_kernel_locked(holder) and isinstance(ts, (int, float))
+                and self._clock() - ts <= 2 * self._ttl)
 
-    def _holder_pid_is_dead(self, holder: dict[str, object]) -> bool:
-        if holder.get("host") != socket.gethostname():
-            return False  # different host (or no host recorded): probe is unsafe
-        pid = holder.get("pid")
-        if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
-            return False  # unknown, or our own (pid-reuse): never claim dead
-        try:
-            os.kill(pid, 0)  # signal 0: existence check, delivers nothing
-        except ProcessLookupError:
-            return True  # no such process — the holder really is gone
-        except OSError:
-            return False  # exists but unsignalable (PermissionError), or can't tell
-        return False  # signal accepted: the holder is alive
 
-    def _refresh_loop(self) -> None:
-        interval = self._ttl / 3
-        while not self._stop.wait(interval):
-            holder = self._read()
-            if holder is not None and holder.get("token") not in (None, self._token):
-                # Someone took over while we were paused: never write again.
-                self._lost.set()
-                return
-            tmp = self._path.with_suffix(".lock.tmp")
-            try:
-                tmp.write_text(self._payload())
-                os.replace(tmp, self._path)
-            except OSError:
-                pass
+def _is_kernel_locked(holder: dict[str, object]) -> bool:
+    return holder.get("token") == _KERNEL_TOKEN
+
+
+def _read_holder(file: FileIO) -> dict[str, object]:
+    """Return what the file says about its holder: nothing after a clean close."""
+    file.seek(0)
+    try:
+        holder = json.loads(file.read())
+    except ValueError:
+        return {}
+    return cast("dict[str, object]", holder) if isinstance(holder, dict) else {}
+
+
+_LOCKS: WeakSet[LeaseLock] = WeakSet()
+
+
+def _drop_inherited_locks() -> None:
+    """In a forked child, close every lock file: a copy would keep a dead parent's store locked."""
+    for lock in _LOCKS:
+        lock.close()
+        lock.on_fork()
+
+
+if sys.platform != "win32":
+    os.register_at_fork(after_in_child=_drop_inherited_locks)

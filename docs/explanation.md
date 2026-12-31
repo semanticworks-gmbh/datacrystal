@@ -153,7 +153,7 @@ The thesis is that your data follows your code ([VISION.md](design/VISION.md)); 
 - No session and no `save()`: you mutate objects and `commit()`, with transparent dirty tracking including in-place `list` and `dict` mutation.
   With a session, the objects would be a cache in front of the database instead of the database.
 - Predictable costs: the rule-based planner, the explicit `dc.Lazy` cut point instead of a pre-fetcher, and durability as a triad you pick, each with a stated loss window.
-- Scope: single-writer by design (owner-confined plus a process lease), scaling within one process and out to many readers through snapshots ([SCALING.md](design/SCALING.md)).
+- Scope: single-writer by design (owner-confined plus a process lock), scaling within one process and out to many readers through snapshots ([SCALING.md](design/SCALING.md)).
   Each ACID letter is stated as strongly as a cited test or setting backs it ([Transactional guarantees](reference.md#transactional-guarantees-acid)), and a feature that does not exist is marked planned.
 - Derived data is rebuildable, never authoritative: indexes, the reverse-reference index, the FTS sidecar and the Arrow mirror are watermark-validated and rebuilt from the records (invariant 11, amended by [ADR-005](design/ADR-005-index-cache.md)).
 

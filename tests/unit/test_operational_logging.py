@@ -11,10 +11,8 @@ from __future__ import annotations
 
 import json
 import logging
-import socket
 import subprocess
 import sys
-import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Annotated, Any
@@ -51,11 +49,12 @@ def evolve(*, class_name: str = "Specimen", **fields: tuple[object, object]) -> 
 
 
 @pytest.fixture
-def exited_pid() -> int:
-    """Return the pid of a process that has run and been reaped."""
-    process = subprocess.Popen([sys.executable, "-c", "pass"])
-    process.wait()
-    return process.pid
+def directory_of_a_dead_writer(tmp_path: Path) -> Path:
+    """Return a store directory that a process opened and then died without closing."""
+    directory = tmp_path / "cabinet"
+    script = "import os, sys, datacrystal as dc; s = dc.Store.open(sys.argv[1]); os._exit(0)"
+    subprocess.run([sys.executable, "-c", script, str(directory)], check=True)
+    return directory
 
 
 @pytest.fixture
@@ -105,6 +104,8 @@ def test_index_cache_at_the_store_watermark_logs_nothing(
         first.store(Mineral(qid="Q1", name="quartz", crystal_system="trigonal"))
         first.commit()
         first.query(dc.fields(Mineral).crystal_system == "trigonal")
+
+    dc.Store.open(tmp_path / "cabinet").close()
 
     with dc.Store.open(tmp_path / "cabinet"):
         events = logged(caplog)
@@ -187,64 +188,43 @@ def test_migration_with_nothing_stale_logs_nothing(
 def test_reclaiming_an_expired_lease_is_logged_as_a_warning(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Given a store directory whose lock file was last refreshed long ago
-    When the store is opened with a half-second lease
-    Then a warning record names the expired lease and the ttl
+    """Given a store directory whose lock file a datacrystal up to 0.10.0 last refreshed long ago
+    When the store is opened
+    Then a warning record names the expired lease
     """
     directory = tmp_path / "cabinet"
     directory.mkdir()
     (directory / "used.lock").write_text(json.dumps({"pid": 1, "token": "gone", "ts": 1000.0}))
 
-    with dc.Store.open(directory, lock_ttl=0.5):
+    with dc.Store.open(directory):
         record = logged(caplog)["stale_lease_reclaimed"]
 
     assert record.level == logging.WARNING
-    assert record.fields["reason"] == "ttl_expired"
-    assert record.fields["lease_ttl_seconds"] == 0.5
+    assert record.fields == {"reason": "ttl_expired"}
 
 
-def test_reclaiming_an_unreadable_lease_is_logged_with_that_reason(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+def test_reclaiming_the_store_of_a_dead_process_is_logged_with_that_reason(
+    directory_of_a_dead_writer: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Given a store directory whose lock file holds no JSON
-    When the store is opened
-    Then the warning names the lease as unreadable
-    """
-    directory = tmp_path / "cabinet"
-    directory.mkdir()
-    (directory / "used.lock").write_text("not json")
-
-    with dc.Store.open(directory, lock_ttl=0.5):
-        record = logged(caplog)["stale_lease_reclaimed"]
-
-    assert record.fields["reason"] == "unreadable"
-
-
-def test_reclaiming_a_lease_of_a_gone_process_is_logged_with_that_reason(
-    tmp_path: Path, exited_pid: int, caplog: pytest.LogCaptureFixture
-) -> None:
-    """Given a store directory whose fresh lock file names a process of this host that has exited
+    """Given a store whose writer ended without closing it
     When the store is opened
     Then the warning names the holder process as gone
     """
-    directory = tmp_path / "cabinet"
-    directory.mkdir()
-    (directory / "used.lock").write_text(json.dumps({
-        "pid": exited_pid, "token": "gone", "host": socket.gethostname(), "ts": time.time()}))
-
-    with dc.Store.open(directory, lock_ttl=30):
+    with dc.Store.open(directory_of_a_dead_writer):
         record = logged(caplog)["stale_lease_reclaimed"]
 
-    assert record.fields["reason"] == "holder_process_gone"
+    assert record.fields == {"reason": "holder_process_gone"}
 
 
 def test_a_fresh_open_logs_no_lease_event(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Given a store directory without a lock file
+    """Given a store that was closed cleanly
     When the store is opened
     Then no lease event is logged
     """
+    dc.Store.open(tmp_path / "cabinet").close()
+
     with dc.Store.open(tmp_path / "cabinet"):
         events = logged(caplog)
 
