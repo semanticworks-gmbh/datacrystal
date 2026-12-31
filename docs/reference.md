@@ -688,6 +688,7 @@ store.attach(consumer)                          # 2. ride the stream from there
 
 - `attach()` requires `consumer.watermark == store.last_tid`: deltas are **not retained**, a consumer that is behind (or ahead — a store restored from backup) must rebuild from a snapshot.
   One attached while an async commit is being written gets that commit's delta too.
+  If that commit becomes durable between the snapshot and `attach()`, which a long bootstrap makes likely, the consumer is one commit behind and `attach()` raises `datacrystal.contract.DeltaGapError`: bootstrap it again from a new snapshot.
   This is by design: sidecars are rebuildable derived data, always.
 - Update ops carry the record's **prior payload**, so index-shaped consumers un-index old values without ever reading the store; `store.delete()` emits **delete tombstones** (`payload` nil, `prior` = the last payload) through the same channel.
 - Every v2 delta carries the **audit stamps** `actor` (the committing principal's uid, `0` = anonymous — see [Actors and principals](#actors-and-principals)) and `at` (int ns, an engine-internal clock; TID stays the only ordering truth).
