@@ -109,12 +109,13 @@ def test_delta_log_segment_is_on_the_platter_before_the_manifest_names_it(
 ) -> None:
     """Given a delta log that recorded one commit
     When the platter at the rename of its manifest is examined
-    Then the segment and the manifest are on it
+    Then the segment, its directory and the manifest are on it
     """
     segments = _inodes(log_of_one_commit, "data/*.dlog")
 
     assert len(segments) == 1
     assert segments <= platter.at_the_last_commit
+    assert _inodes(log_of_one_commit, "data") <= platter.at_the_last_commit
     assert _inodes(log_of_one_commit, "manifest.json") <= platter.at_the_last_commit
 
 
@@ -133,12 +134,13 @@ def test_mirror_segments_are_on_the_platter_before_the_manifest_names_them(
 ) -> None:
     """Given a mirror that wrote a segment in each of two commits
     When the platter at the rename of its manifest is examined
-    Then both segments are on it
+    Then both segments and their directory are on it
     """
-    segments = _inodes(mirror_of_two_commits.parquet_dir(Drawer), "*.parquet")
+    directory = mirror_of_two_commits.parquet_dir(Drawer)
+    segments = _inodes(directory, "*.parquet")
 
     assert len(segments) == 2
-    assert segments <= platter.at_the_last_commit
+    assert segments | {directory.stat().st_ino} <= platter.at_the_last_commit
 
 
 def test_compacted_segment_is_on_the_platter_before_the_old_ones_go(
