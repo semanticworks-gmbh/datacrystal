@@ -2,6 +2,7 @@
 
 What must always hold, where the code enforces it, and which check would notice if it stopped holding.
 The rule behind this file is `verified-guarantees` in [STANDARDS.md](../../STANDARDS.md); `tests/fitness/test_guarantees.py` keeps the checks named here and the `@pytest.mark.guarantee` markers in the tests identical.
+How to find and prove one is in [PROVING.md](PROVING.md).
 
 This is a pilot on one ruling of [ADR-008](ADR-008-permissions-contract.md) and three of the invariants in [AGENTS.md](../../AGENTS.md#load-bearing-invariants-violating-one--an-architectural-regression-not-a-style-issue), which stays their authority; the numbers are the same.
 The other invariants and the other testable rulings of ADR-008 follow only if the pilot proves useful.

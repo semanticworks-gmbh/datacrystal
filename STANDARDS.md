@@ -38,6 +38,7 @@ Cite a rule by its slug.
 - **Applies to:** the guarantees listed there, a pilot on invariants 3, 5 and 10 and on ADR-008 R8.
 - **Enforced by:** ci — `tests/fitness/test_guarantees.py` compares the checks named in the file with the markers in both directions; review for the rest — the author removes the enforcement once and runs the checks when an entry or its enforcement changes; cannot see: a check that passes whatever the code does, a limit nobody wrote down.
 - **Example:** `tests/unit/test_lock.py::test_commit_after_a_lost_lease_is_refused`
+- **How:** `docs/design/PROVING.md`; in Claude Code the skill `prove-guarantee`.
 - **Source:** datacrystal's own (2026-12-30), after the owner's concept "Verifiable guarantees and testing".
 
 ### git-hooks
