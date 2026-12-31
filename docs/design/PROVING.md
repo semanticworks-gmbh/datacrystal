@@ -17,25 +17,29 @@ A plain test is enough for everything else.
 ## Steps
 
 1. **State it.**
-   Write one sentence without "should", name the place that enforces it, and list who could break it: another thread, another process, a crash, a second commit, a retry.
-2. **Remove the enforcement and run the suite.**
-   If nothing fails, the guarantee has no check yet, whatever the coverage says.
-   Undo the change afterwards.
+   Write one sentence without "should", name the place that enforces it, and list who could break it: another thread, another process, a crash, a second commit, a retry, or caller code that runs inside the operation (an iterable, a sort key, `__eq__`).
+   Name the kinds of store it covers (sync, async, follower); one you do not check becomes a limit.
+2. **Remove each place that enforces it, one at a time, and run the suite.**
+   If nothing fails, that place has no check yet, whatever the coverage says; removing all of them at once hides such gaps.
+   Work in a worktree of its own, where no other check is running.
 3. **Look for a counterexample, with the cheapest check that could find one** (table below).
-   Judge the result with a second, simpler statement of the rule, never with the code under test.
+   Judge the result with a second, simpler statement of the rule, never with the code under test: a builtin `list` for our list, or memory compared with the reopened store.
 4. **Show that the check can fail.**
-   Hand it a broken version of the code; a search that finds nothing there proves nothing.
+   Break each enforcing place again, now against the new check, and make sure that every edit really changed the code; a search that finds nothing there proves nothing.
 5. **Reproduce a counterexample through the public API** before calling it a defect.
+   Then look for every other place with the same cause.
+   Fix it in a commit of its own, with a test that failed before; if it cannot be fixed, write a limit and tell the owner.
    If it is a security defect, tell the owner before it appears in an issue, a branch or a pull request.
 6. **Record it.**
-   Add the entry to GUARANTEES.md with its checks, the removal check and every limit you know, and mark the tests with `@pytest.mark.guarantee("<ID>")`.
+   Add the entry to GUARANTEES.md in the form of the existing ones, with its checks, the removal check and every limit you know, and mark the tests with `@pytest.mark.guarantee("<ID>")`.
+   A new ID also changes the scope named in STANDARDS.md, in AGENTS.md and at the top of GUARANTEES.md.
 
 ## Which check
 
 | Question | Check | Example here |
 |---|---|---|
 | Does this known case behave? | test | `tests/unit/test_lock.py` |
-| Pure logic with few inputs | exhaustive: every case in a small scope | `tests/property/_label_gate_search.py` |
+| Few inputs; a real store is fine when many cases share it | exhaustive: every case in a small scope | `tests/property/_label_gate_search.py` |
 | Many shapes of input, or long histories | property (Hypothesis) | `tests/property/test_query_oracle.py` |
 | Another process, a pause or a crash | fault injection on a real process (SIGKILL, SIGSTOP) | `tests/unit/test_commit_fence.py` states the cases found this way |
 | Pure logic with too many inputs to try all | solver, on demand | none yet |
@@ -47,13 +51,9 @@ Keep the search under a few seconds, and write its scope into the entry as a lim
 
 ## Solvers, on demand
 
-A solver is not a dependency of this repository; run it for the one question and keep the finding as a test or an exhaustive check.
+In the pilot they only confirmed what the exhaustive search had shown, so none is a dependency; keep a finding as a test.
 
-- **CrossHair** runs the real Python function on symbolic inputs and looks for a broken contract:
-  `uv run --with crosshair-tool crosshair check <file.py>`.
-  Read "no counterexample" together with its time limit; it is not a proof unless it says that every path was confirmed.
-- **Z3** answers questions about a model you write by hand:
-  `uv run --with z3-solver python <file.py>`.
+- **CrossHair** tries the real Python function on symbolic inputs: `uv run --with crosshair-tool crosshair check --report_all <file.py>`.
+  Only "Confirmed over all paths" is a proof.
+- **Z3** answers questions about a model written by hand: `uv run --with z3-solver python <file.py>`.
   The model says nothing about the Python code, so it never stands alone.
-
-In the pilot both only confirmed what the exhaustive search had already shown.
