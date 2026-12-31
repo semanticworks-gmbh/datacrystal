@@ -16,8 +16,9 @@ import socket
 import sys
 import time
 from collections.abc import Callable
+from io import FileIO
 from pathlib import Path
-from typing import IO, cast
+from typing import cast
 from weakref import WeakSet
 
 from datacrystal._errors import StoreLockedError
@@ -33,22 +34,28 @@ if sys.platform == "win32":
 
     _LOCKED_BYTE = 1 << 30  # far behind the content, which a locked byte would make unreadable
 
-    def _try_lock(file: IO[str]) -> bool:
+    def _try_lock(file: FileIO) -> bool:
         file.seek(_LOCKED_BYTE)
         try:
             msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
         except PermissionError:
             return False
         return True
+
+    def _unlock(file: FileIO) -> None:
+        """Do nothing: closing the file is enough where no process forks."""
 else:
     import fcntl
 
-    def _try_lock(file: IO[str]) -> bool:
+    def _try_lock(file: FileIO) -> bool:
         try:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return False
         return True
+
+    def _unlock(file: FileIO) -> None:
+        fcntl.flock(file, fcntl.LOCK_UN)
 
 
 class LeaseLock:
@@ -57,7 +64,7 @@ class LeaseLock:
         self._path = path
         self._ttl = ttl
         self._clock = clock
-        self._file: IO[str] | None = None
+        self._file: FileIO | None = None
         _LOCKS.add(self)
 
     @property
@@ -73,27 +80,34 @@ class LeaseLock:
     def acquire(self) -> None:
         """Take the lock, or raise ``StoreLockedError`` while another owner is alive."""
         while self.lost:  # again if a datacrystal up to 0.10.0 replaced the file meanwhile
-            self.close()
-            self._file = self._path.open("a+", encoding="utf-8")
+            self._free()
+            # Unbuffered: the fork hook would wait forever for a buffer another thread was using.
+            self._file = self._path.open("a+b", buffering=0)
             self._claim(self._file)
 
     def release(self) -> None:
         """Free the lock; the emptied file tells every version that the owner closed cleanly."""
         if self._file is not None:
             self._file.truncate(0)
+            self._free()
+
+    def _free(self) -> None:
+        """Unlock, then close: a subprocess between fork and exec still has the file open."""
+        if self._file is not None:
+            _unlock(self._file)
             self.close()
 
     def close(self) -> None:
-        """Close the file, which frees the lock unless a forked process still has it open."""
+        """Close the file without unlocking it: in a forked child the lock is the parent's."""
         if self._file is not None:
             self._file.close()
             self._file = None
 
-    def _claim(self, file: IO[str]) -> None:
+    def _claim(self, file: FileIO) -> None:
         locked = _try_lock(file)
         holder = _read_holder(file)
         if not locked or self._is_live_heartbeat(holder):
-            self.close()
+            self._free()
             raise StoreLockedError(
                 f"store is in use by pid {holder.get('pid', '?')} on host "
                 f"{holder.get('host', '?')} (lock file {self._path}); datacrystal is "
@@ -104,9 +118,8 @@ class LeaseLock:
             logger.warning("stale_lease_reclaimed", extra={
                 "reason": "holder_process_gone" if _is_kernel_locked(holder) else "ttl_expired"})
         file.truncate(0)
-        json.dump({"pid": os.getpid(), "host": socket.gethostname(),
-                   "token": _KERNEL_TOKEN, "ts": _NEVER_EXPIRES}, file)
-        file.flush()
+        file.write(json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                               "token": _KERNEL_TOKEN, "ts": _NEVER_EXPIRES}).encode())
 
     def _is_live_heartbeat(self, holder: dict[str, object]) -> bool:
         """Whether a datacrystal up to 0.10.0, which takes no kernel lock, still refreshes it."""
@@ -119,7 +132,7 @@ def _is_kernel_locked(holder: dict[str, object]) -> bool:
     return holder.get("token") == _KERNEL_TOKEN
 
 
-def _read_holder(file: IO[str]) -> dict[str, object]:
+def _read_holder(file: FileIO) -> dict[str, object]:
     """Return what the file says about its holder: nothing after a clean close."""
     file.seek(0)
     try:

@@ -2,17 +2,24 @@
 
     python -m tests.integration._writer_app <store-dir>
 
-``commit`` commits one mineral, ``fork`` leaves a child behind that only waits, and
-``commit-in-fork`` commits and closes in a forked child; each answers with one stdout line.
+``commit`` commits one mineral, ``close`` closes the store, ``fork`` leaves a child behind that only
+waits, ``fork-in-c`` one that never ran Python's fork hooks, ``commit-in-fork`` commits and closes
+in a forked child, and ``fork-while-opening`` forks while threads open other stores; each answers
+with one stdout line.
 """
 
 from __future__ import annotations
 
+import ctypes
 import os
 import signal
 import sys
+import threading
 
 import datacrystal as dc
+
+OPENING_THREADS = 4
+FORKS_WHILE_OPENING = 100
 
 
 @dc.entity
@@ -51,6 +58,39 @@ def _commit_in_a_forked_child(store: dc.Store) -> None:
     os.waitpid(child, 0)
 
 
+def _fork_in_c() -> None:
+    """Leave a child as every subprocess is between its fork and its exec: it holds all files."""
+    libc = ctypes.PyDLL(None)
+    child = libc.fork()
+    if child == 0:
+        libc.pause()
+    _answer(str(child))
+
+
+def _fork_while_threads_open_stores(path: str) -> None:
+    done = threading.Event()
+
+    def open_and_close(directory: str) -> None:
+        while not done.is_set():
+            dc.Store.open(directory).close()
+
+    threads = [
+        threading.Thread(target=open_and_close, args=(f"{path}-{number}",))
+        for number in range(OPENING_THREADS)
+    ]
+    for thread in threads:
+        thread.start()
+    for _ in range(FORKS_WHILE_OPENING):
+        child = os.fork()
+        if child == 0:
+            os._exit(0)
+        os.waitpid(child, 0)
+    done.set()
+    for thread in threads:
+        thread.join()
+    _answer("every child ended")
+
+
 def main(path: str) -> None:
     """Hold the store at ``path`` until stdin ends."""
     with dc.Store.open(path) as store:
@@ -59,10 +99,17 @@ def main(path: str) -> None:
             match line.strip():
                 case "commit":
                     _commit(store)
+                case "close":
+                    store.close()
+                    _answer("closed")
                 case "fork":
                     _fork_a_waiting_child()
                 case "commit-in-fork":
                     _commit_in_a_forked_child(store)
+                case "fork-in-c":
+                    _fork_in_c()
+                case "fork-while-opening":
+                    _fork_while_threads_open_stores(path)
 
 
 if __name__ == "__main__":

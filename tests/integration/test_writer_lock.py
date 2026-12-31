@@ -157,3 +157,32 @@ def test_store_stays_locked_after_a_forked_child_closed_it(
 
     with pytest.raises(dc.StoreLockedError):
         dc.Store.open(tmp_path / "s")
+
+
+def test_closed_store_opens_again_while_a_subprocess_is_still_starting(
+    writer: WriterProcess, tmp_path: Path
+) -> None:
+    """Between fork and exec a subprocess has every file of its parent open, the lock file too.
+
+    Given a process that closed its store after it forked a child that ran no fork hook
+    When the store is opened here
+    Then a store is returned while the child still runs
+    """
+    child = int(writer.ask("fork-in-c"))
+    writer.ask("close")
+
+    with dc.Store.open(tmp_path / "s") as reopened:
+        assert isinstance(reopened, dc.Store)
+        assert is_running(child)
+
+
+def test_fork_while_other_threads_open_stores_never_hangs_the_child(
+    writer: WriterProcess,
+) -> None:
+    """The fork hook touches lock files that another thread was using when the process forked.
+
+    Given a process whose threads keep opening and closing stores
+    When it forks a hundred children, each of which exits at once
+    Then every child ends
+    """
+    assert writer.ask("fork-while-opening") == "every child ended"
