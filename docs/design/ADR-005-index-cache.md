@@ -129,5 +129,5 @@ The cache remains never-authoritative, so the default change cannot affect corre
 The implementation is one file, not the segments and manifest of points 3 and 6, and it is never synced: a power loss can leave it torn.
 A CRC32 in front of the document finds that, so point 4 ("a corrupt cache is always detected") holds without the cost of a sync.
 A watermark alone does not tell two timelines apart: after a store went back, other commits reach the same TID.
-The writer therefore deletes a cache at another watermark when it opens the store.
-**Limit:** a session with `cache_index=False` neither reads nor deletes the file, so an old cache can survive it.
+The writer therefore deletes a cache at another watermark when it opens the store, and any cache when it opens with `cache_index=False`, and syncs the deletion.
+**Limit:** a store that went back to the watermark of its cache, but with other commits, cannot be told apart; restoring one whole directory never does that.

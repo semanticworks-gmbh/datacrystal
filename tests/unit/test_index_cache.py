@@ -7,6 +7,7 @@ whose index markers no longer match the live class (never authoritative).
 
 from __future__ import annotations
 
+import os
 import shutil
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
@@ -515,11 +516,14 @@ def cabinet_with_a_damaged_cache(cached_cabinet_of_six_rocks: Path) -> Path:
 
 
 @pytest.fixture
-def cabinet_back_at_the_watermark_of_its_cache(tmp_path: Path) -> Path:
+def cabinet_back_at_the_watermark_of_its_cache(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Path:
     """Return a cabinet that lost its second commit and made another one in its place.
 
     The index cache was written after the lost commit (rock "lost"), the store then went back one
     commit, as after a power loss or a restore, and a writer committed the rock "kept" and died.
+    The parameter is the ``cache_index`` of that writer.
     """
     path, crashed = tmp_path / "cabinet", tmp_path / "crashed"
     with dc.Store.open(path) as s:
@@ -531,7 +535,7 @@ def cabinet_back_at_the_watermark_of_its_cache(tmp_path: Path) -> Path:
         s.commit()
         s.count(F.name == "lost")
     shutil.copy(tmp_path / "one_commit.sqlite", path / "data.sqlite")
-    with dc.Store.open(path) as s:
+    with dc.Store.open(path, cache_index=request.param) as s:
         s.store(Rock(name="kept"))
         s.commit()
         shutil.copytree(path, crashed, ignore=shutil.ignore_patterns("used.lock", "*-shm"))
@@ -549,6 +553,9 @@ def test_damaged_cache_is_rebuilt_from_the_records(cabinet_with_a_damaged_cache:
     assert found is not None
 
 
+@pytest.mark.parametrize(
+    "cabinet_back_at_the_watermark_of_its_cache", [True, False], indirect=True
+)
 def test_cache_of_a_lost_commit_does_not_answer_for_the_commit_that_took_its_tid(
     cabinet_back_at_the_watermark_of_its_cache: Path,
 ) -> None:
@@ -560,3 +567,28 @@ def test_cache_of_a_lost_commit_does_not_answer_for_the_commit_that_took_its_tid
         found = reopened.get(Rock, name="kept")
 
     assert found is not None
+
+
+@pytest.fixture
+def synced_inodes(monkeypatch: pytest.MonkeyPatch) -> set[int]:
+    """Return the inodes handed to ``os.fsync`` from now on, in place of the real call."""
+    inodes: set[int] = set()
+
+    def record(fd: int) -> None:
+        inodes.add(os.fstat(fd).st_ino)
+
+    monkeypatch.setattr("os.fsync", record)
+    return inodes
+
+
+def test_deletion_of_an_outdated_cache_is_synced(
+    cached_cabinet_of_six_rocks: Path, synced_inodes: set[int]
+) -> None:
+    """Given a cabinet with an index cache
+    When a writer without a cache opens it, which deletes the file
+    Then the directory is synced, or a power loss could bring the cache back after more commits
+    """
+    with dc.Store.open(cached_cabinet_of_six_rocks, cache_index=False):
+        assert not (cached_cabinet_of_six_rocks / "index.cache").exists()
+
+    assert cached_cabinet_of_six_rocks.stat().st_ino in synced_inodes

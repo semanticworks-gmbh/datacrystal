@@ -68,9 +68,11 @@ def stale_cache_directory(tmp_path: Path) -> tuple[Path, int]:
         first.query(dc.fields(Mineral).crystal_system == "trigonal")
         with first.snapshot() as snapshot:
             cached_watermark = snapshot.tid
-    with dc.Store.open(directory, cache_index=False) as second:
+    outdated = (directory / "index.cache").read_bytes()
+    with dc.Store.open(directory) as second:
         second.store(Mineral(qid="Q2", name="azurite", crystal_system="monoclinic"))
         second.commit()
+    (directory / "index.cache").write_bytes(outdated)  # as if the second session had died
     return directory, cached_watermark
 
 

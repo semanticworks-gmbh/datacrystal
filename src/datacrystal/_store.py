@@ -661,6 +661,8 @@ class Store:
         lock = LeaseLock(directory / "used.lock", ttl=lock_ttl)
         lock.acquire()
         try:
+            if not cache_index:  # this session's commits would leave an old cache behind
+                IndexCache(directory / "index.cache").discard()
             backend = SqliteBackend(directory / "data.sqlite", durability=durability)
             # Off-thread P2 shares the connection with owner-thread reads;
             # that requires a serialized sqlite3 build (CPython's default).

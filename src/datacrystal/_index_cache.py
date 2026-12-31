@@ -16,6 +16,7 @@ from typing import Any, cast
 
 import msgspec
 
+from datacrystal._durable import sync_path
 from datacrystal._records import crc, decode_scalar_tree, encode_scalar_tree
 
 # Bumped when admitting datetime/date keys: the codec now routes temporal leaves
@@ -67,12 +68,18 @@ class IndexCache:
             logger.info("index_cache_discarded", extra={
                 "reason": "watermark_mismatch", "cached_watermark": doc.get("watermark"),
                 "store_watermark": watermark})
-            self._path.unlink(missing_ok=True)
+            self.discard()
             return None
         classes = doc.get("classes")
         if not isinstance(classes, dict):
             return None
         return {"classes": cast("dict[str, Any]", classes), "reverse": doc.get("reverse")}
+
+    def discard(self) -> None:
+        """Delete the cache for good: synced, so that a power loss cannot bring it back."""
+        if self._path.exists():
+            self._path.unlink()
+            sync_path(self._path.parent)
 
     def write(self, watermark: int, blobs: dict[str, Any],
               reverse: dict[str, Any] | None = None) -> None:
