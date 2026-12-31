@@ -14,7 +14,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = re.compile(r"^### (?P<id>[A-Z0-9]+-[A-Z]*\d+) · ", re.MULTILINE)
-CHECK = re.compile(r"^- \*\*Check \((?:test|property|fitness|proof)\):\*\* `(\w+)`$", re.MULTILINE)
+CHECK = re.compile(
+    r"^- \*\*Check \((?:test|property|fitness|exhaustive|proof)\):\*\* `(\w+)`$", re.MULTILINE
+)
 CHECK_LINE = re.compile(r"^- \*\*Check", re.MULTILINE)
 CRITICAL = re.compile(r"^- \*\*Critical:\*\* (?:yes|no)$", re.MULTILINE)
 

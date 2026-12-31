@@ -159,6 +159,7 @@ def unshare(rec: object, group: int) -> None:
     """Remove ``group`` from ``rec``'s groups; an absent group is a no-op that buffers no write.
 
     Floors are untouched; use :func:`protect`.
+    The commit gate refuses it if a floor you reach now would end above your authority (R8).
     """
     labelled = _staged(rec)
     _check_group(group)
