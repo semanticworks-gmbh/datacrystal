@@ -1,0 +1,28 @@
+#!/bin/sh
+# The static gates, one definition for the pre-push hook and the `rules` job in .github/workflows/ci.yml.
+# Runs in the checkout it is called from. $1 is the ref a branch is compared with: without it (a commit on main)
+# the two gates that judge only changed lines or modules do not run.
+# Every gate runs even after a red one, so one run shows all findings.
+base=$1
+failed=
+gate() {
+  echo "== $1"
+  shift
+  "$@" || failed=1
+}
+
+# --locked: a uv.lock that does not match pyproject.toml fails here instead of being rewritten.
+gate "environment" uv sync -q --locked --all-extras
+gate "ruff" uvx ruff check .
+gate "suppressions" uv run -q scripts/check_suppressions.py
+gate "pyrefly" uv run -q pyrefly check
+for self_test in scripts/test_*.py; do
+  [ ! -e "$self_test" ] || gate "$self_test" uv run -q "$self_test"
+done
+if [ -n "$base" ]; then
+  gate "one sentence per line" uv run -q scripts/check_wrap.py --since "$base"
+  test_modules=$(.githooks/test-modules "$base...HEAD") || failed=1
+  # shellcheck disable=SC2086  # one module per word
+  [ -z "$test_modules" ] || gate "test rules" uv run -q scripts/testrules.py $test_modules
+fi
+[ -z "$failed" ]

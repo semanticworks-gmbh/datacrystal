@@ -29,6 +29,18 @@ uvx ruff check .              # lint, config in ruff.toml (line length 100)
 uv run pyrefly check          # types on src, examples, benchmarks, tests — 0 errors
 ```
 
+Switch the git hooks on once per clone, so a fault shows before the push and not minutes later in CI:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- A commit runs the static checks on what is staged, about 2 seconds.
+- A push runs CI's static gates and the full suite on half your cores, under a minute, in a temporary clone of the commit: you can keep editing meanwhile, and a file you forgot to add fails here.
+- It skips the suite when only files change that no test reads, such as a workflow; `PYTEST_XDIST_AUTO_NUM_WORKERS=2 git push` takes fewer workers.
+- The hooks are optional for you, CI runs the same gates on every PR that is not a draft; on macOS it runs on main only, so say in the PR if a change needs a check there.
+- Opening the repo in Claude Code switches them on by itself (`.claude/settings.json`).
+
 The README quickstart and `examples/minerals/demo.py` must each run **twice** from a clean
 directory — the second run must find the first run's data.
 

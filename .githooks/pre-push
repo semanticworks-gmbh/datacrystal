@@ -1,0 +1,83 @@
+#!/bin/sh
+# A push runs the static gates of CI, then the full suite on several workers, about 40 seconds (standard git-hooks in STANDARDS.md).
+# Each pushed commit is checked in a temporary clone, never in the working tree: an uncommitted edit, a file nobody added
+# or another branch being checked out cannot change the verdict, and the tree stays free for work while the tests run.
+remote=$1
+hooks=$(cd "$(dirname "$0")" && pwd) || exit 1
+
+# Git hands a hook its GIT_DIR and the like; a git command in the clone or in a test must not inherit them.
+# The two others would make uv sync the clone into the developer's own environment.
+# shellcheck disable=SC2046  # one name per word
+unset $(git rev-parse --local-env-vars) UV_PROJECT_ENVIRONMENT VIRTUAL_ENV
+
+root=$PWD
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/datacrystal-push.XXXXXX") || exit 1
+trap 'rm -rf "$scratch"' EXIT
+trap 'exit 130' HUP INT TERM
+
+say() { echo "pre-push: $*"; }
+refuse() { echo "pre-push: $*; never --no-verify (standard git-hooks)" >&2; exit 1; }
+commit_of() { git rev-parse --quiet --verify "$1^{commit}"; }
+main=$(commit_of "refs/remotes/$remote/main" || commit_of refs/remotes/origin/main) || main=
+
+# Sets `changes` to what the push of $1 adds to the remote tip $2, or for a new branch to main.
+# Without either to compare with, every file counts.
+find_changes() {
+  if commit_of "$2" >/dev/null; then
+    changes=$(git diff --no-renames --name-status "$2" "$1")
+  elif [ -n "$main" ]; then
+    changes=$(git diff --no-renames --name-status "$main...$1" 2>/dev/null)
+  else
+    false
+  fi || changes=$(git ls-tree -r --name-only "$1" | sed 's/^/A	/')
+}
+
+check() {
+  commit=$1 with_suite=$2
+  clone=$scratch/$commit
+  if [ ! -d "$clone" ]; then
+    git clone --quiet --shared --no-checkout "$root" "$clone" && git -C "$clone" checkout --quiet --detach "$commit" ||
+      refuse "cannot check out $commit in a temporary clone"
+  fi
+  base=
+  if [ -n "$main" ] && git merge-base "$main" "$commit" >/dev/null; then
+    base=$main
+  else
+    say "no common history with main here (a shallow clone?): the gates on changed lines and modules do not run"
+  fi
+  cd "$clone" || exit 1
+  if [ ! -x .githooks/rules ]; then
+    say "this commit has no .githooks/rules, so NOTHING was checked here"
+  else
+    .githooks/rules "$base" || refuse "a static gate is red, fix it first"
+    if [ -n "$with_suite" ]; then
+      : "${PYTEST_XDIST_AUTO_NUM_WORKERS:=$(.githooks/workers)}"
+      export PYTEST_XDIST_AUTO_NUM_WORKERS
+      say "full suite on $PYTEST_XDIST_AUTO_NUM_WORKERS workers"
+      # loadfile: the registry of entity classes is process-global, so a test module stays whole in one worker.
+      uv run -q pytest -q -n auto --dist loadfile --basetemp="$scratch/pytest" || refuse "the suite is red, fix it first"
+    else
+      say "no file changed that a test can see, so the suite is skipped"
+    fi
+  fi
+  cd "$root" || exit 1
+}
+
+refs=$(cat)
+checked=
+while read -r _ local_sha remote_ref remote_sha; do
+  commit=$(commit_of "$local_sha") || continue # a deletion pushes the zero id: nothing to check
+  find_changes "$commit" "$remote_sha"
+  [ -n "$changes" ] || { say "$remote_ref adds no change to check"; continue; }
+  with_suite=
+  # A filter that cannot run has not shown that the suite may be skipped.
+  selected=$(printf '%s\n' "$changes" | "$hooks/relevant") || selected=unknown
+  [ -z "$selected" ] || with_suite=suite
+  # A branch and a tag on one commit are checked once.
+  case $checked in *"$commit:suite"* | *"$commit:$with_suite "*) continue ;; esac
+  say "$remote_ref: checking commit $(git rev-parse --short "$commit"), not the working tree"
+  check "$commit" "$with_suite" </dev/null
+  checked="$checked$commit:$with_suite "
+done <<REFS
+$refs
+REFS

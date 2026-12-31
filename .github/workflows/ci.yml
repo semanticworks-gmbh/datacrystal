@@ -1,19 +1,59 @@
-# PR gate (KICKOFF §7 "Runs"): lint → types → tests (incl. fitness gates +
+# PR gate (KICKOFF §7 "Runs"): the static gates beside tests (incl. fitness gates +
 # SIGKILL crash test) → perf-gate warnings (KICKOFF §6 PR subset) →
 # demo-run-twice → wheel purity. Nightly trends + deep torture: nightly.yml (later).
+# The hooks in .githooks/ run the static gates and the suite before a push (standard git-hooks);
+# this workflow is the safety net for whoever has not switched them on.
 name: ci
 
 on:
   push:
     branches: [main]
   pull_request:
+    # The default types plus ready_for_review: a draft runs nothing, so marking it ready must start the run.
+    types: [opened, synchronize, reopened, ready_for_review]
+  # Every job on both systems, on any branch: `gh workflow run ci.yml --ref <branch>`.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A newer push to a PR makes its running check worthless, and the queue is short of runners, not of minutes.
+# Every other run has a group of its own, so none waits or is cancelled: each commit on main is checked.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  rules:
+    # The static gates in one job: each takes seconds, while every job of its own checks out, installs uv and queues.
+    # The script is the one the pre-push hook runs, so both always check the same.
+    # It runs once, on Linux: no gate in it depends on the system.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # two gates compare the branch with its base
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Static gates (.githooks/rules)
+        env:
+          # Empty outside a PR: the gates on changed lines and modules have nothing to compare there.
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: .githooks/rules "$BASE"
+
   test:
+    # The full suite on every PR although the pre-push hook ran it: an outside contributor has no hooks.
+    # macOS on main and by hand only: its runners queue for minutes, the maintainer's hook already ran the suite
+    # on macOS, and what an outside PR breaks there shows on main at the latest.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -24,20 +64,6 @@ jobs:
 
       - name: Sync environment (Python pinned via .python-version; extras for their tests)
         run: uv sync --all-extras
-
-      - name: Lint (ruff)
-        run: uvx ruff check .
-
-      - name: Suppressions (standard typed-python — noqa codes and reasons in src/)
-        run: |
-          uv run scripts/test_check_suppressions.py
-          uv run scripts/check_suppressions.py
-
-      - name: Mutation check script (its self-tests; the check itself runs locally, #193)
-        run: uv run scripts/test_mutation_changed.py
-
-      - name: Type check (Pyrefly — src, examples, benchmarks, tests)
-        run: uv run pyrefly check
 
       - name: Tests (unit, property, integration, extras, fitness gates)
         run: uv run pytest -q
@@ -70,45 +96,3 @@ jobs:
           assert not bad, f"native code in the wheel: {bad}"
           print(f"wheel OK: {wheel}")
           EOF
-
-  docs-wrap:
-    # Standard teaching-docs: one sentence per line, on the Markdown lines the PR adds (no-op on push to main).
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: check_wrap self-tests
-        run: uv run scripts/test_check_wrap.py
-
-      - name: One sentence per line
-        run: uv run scripts/check_wrap.py --since "origin/${{ github.base_ref }}"
-
-  test-rules:
-    # Standard readable-tests: testrules on every test module the PR changes (no-op on push to main).
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: testrules self-tests
-        run: uv run scripts/test_testrules.py
-
-      - name: Changed test modules
-        run: git diff --name-only --diff-filter=d "origin/${{ github.base_ref }}...HEAD" -- ':(glob)tests/**/test_*.py' ':(glob)benchmarks/test_*.py' scripts/test_check_suppressions.py > changed.txt
-
-      - name: Gate
-        run: |
-          if [ -s changed.txt ]; then xargs uv run scripts/testrules.py < changed.txt; else echo "no test module changed"; fi

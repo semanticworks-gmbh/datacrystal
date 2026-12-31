@@ -1,0 +1,5 @@
+#!/bin/sh
+# Prints the changed modules that standard readable-tests gates; the arguments say which `git diff`.
+# The one list of them, for the pre-commit hook, the pre-push hook and CI.
+git diff --name-only --diff-filter=d "$@" -- \
+  ':(glob)tests/**/test_*.py' ':(glob)benchmarks/test_*.py' scripts/test_check_suppressions.py scripts/test_githooks.py

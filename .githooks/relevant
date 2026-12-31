@@ -1,0 +1,5 @@
+#!/bin/sh
+# Reads `git diff --no-renames --name-status` on stdin and prints the paths that can change a test's outcome.
+# Only what no test opens drops out; Markdown stays, since the fitness tests read the docs, and so does anything not listed.
+# A deletion always stays: a doc may link to the file, and the link gate checks that the target exists.
+awk -F '\t' '$1 == "D" || $2 !~ /^(\.github\/|\.githooks\/|\.claude\/|assets\/|evals\/|mutation\/|\.gitignore$)/ { print $2 }'

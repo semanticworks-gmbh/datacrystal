@@ -14,5 +14,6 @@ Claude Code idiom that other agents don't share.
   one-line `Token ledger:` in the body — the cost of agent-driven delivery, in the open. Format and
   where the numbers come from (`/cost`, a Workflow's `subagent_tokens`, `ccusage`) are in
   `docs/design/BACKLOG-PROCESS.md`.
+- **Git hooks**: `.claude/settings.json` switches `.githooks/` on at session start and denies `--no-verify`; a push takes about a minute, so give it a timeout that fits.
 - **Auto-memory**: the persistent memory index is `MEMORY.md`; write project/feedback/user facts there
   as they're learned (the harness injects the recall + write contract each session).

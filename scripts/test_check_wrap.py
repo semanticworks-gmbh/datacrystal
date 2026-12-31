@@ -12,7 +12,9 @@ Plain asserts, no pytest — no project dependency.
 
 from __future__ import annotations
 
+import contextlib
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -60,6 +62,18 @@ def test_the_since_gate_counts_only_the_lines_a_branch_added() -> None:
     assert check_wrap.touches_added("line 41: hard-wrapped — write one sentence per line", {42})
     assert check_wrap.touches_added("line 42: hard-wrapped — write one sentence per line", {42})
     assert not check_wrap.touches_added("line 5: hard-wrapped — write one sentence per line", {42})
+
+
+def test_the_staged_gate_reads_the_index_not_the_working_tree() -> None:
+    """Given a staged wrap fixed in the working tree only, When checked, Then it is named."""
+    with tempfile.TemporaryDirectory() as folder, contextlib.chdir(folder):
+        check_wrap.git("init", "-q")
+        Path("README.md").write_text("A sentence that was\nbroken by hand.\n", encoding="utf-8")
+        check_wrap.git("add", "README.md")
+        Path("README.md").write_text("One sentence.\n", encoding="utf-8")
+        assert check_wrap.added_problems("--cached", "") == [
+            "README.md: line 1: hard-wrapped — write one sentence per line"
+        ]
 
 
 def main() -> int:
