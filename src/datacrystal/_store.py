@@ -17,8 +17,8 @@ import time
 import warnings
 from collections import deque
 from collections.abc import Callable, Generator, Iterable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -265,6 +265,18 @@ class _CommitAttempt:
         return False
 
 
+def _outcome_of(applied: Future[None]) -> BaseException | None:
+    """Wait for a running P2 through any number of interrupts; only its outcome settles.
+
+    Leaving on a second Ctrl-C would skip both finalize and rollback: the captured changes would
+    be lost and the TID sequence would have a gap (invariant 5).
+    """
+    while not applied.done():
+        with suppress(BaseException):  # commit() re-raises the first interrupt
+            wait({applied})
+    return applied.exception()
+
+
 class Store:
     """An open datacrystal store. Create via :meth:`Store.open`."""
 
@@ -279,6 +291,7 @@ class Store:
         self._lock = lock
         self._owner = threading.get_ident()
         self._closed = False
+        self._superseded = False  # another writer committed: final, even once discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
         self._dirty: dict[int, Any] = {}
@@ -493,10 +506,15 @@ class Store:
         A discarded NEW entity is untracked again (no OID): ``store()`` it to write it.
         """
         self._enter()
+        first_unallocated_tid = self._alloc.tid_watermark
         for oid, new_entity in [*self._new.items(), *self._cancelled_new.items()]:
             detach(new_entity)
             self._restore_prestamp_labels(oid, new_entity)
         self._refresh_from_backend()
+        # A TID this store never allocated is another writer's: adopting its sequence would let
+        # this one commit without the lease (invariant 10). A follower never commits locally.
+        if self._alloc.tid_watermark > first_unallocated_tid:
+            self._superseded = True
         return self._last_tid
 
     def committing(self, *, retries: int = 3) -> Iterator[_CommitAttempt]:
@@ -702,11 +720,20 @@ class Store:
         if self._index_cache is not None:
             blobs = self._index.dump_for_cache()
             reverse = self._index.dump_reverse()  # #63: cache incoming()'s index too
-            if blobs or reverse is not None:
+            if (blobs or reverse is not None) and self._is_at_the_durable_watermark():
                 self._index_cache.write(self._last_tid, blobs, reverse)
         self._backend.close()
         if self._lock is not None:
             self._lock.release()
+
+    def _is_at_the_durable_watermark(self) -> bool:
+        """Report whether no other writer committed since; a stale cache would replace its own."""
+        view = self._backend.read_view()
+        try:
+            next_tid = int(view.boot().meta.get("next_tid", TID_BASE))
+        finally:
+            view.close()
+        return next_tid == self._last_tid + 1
 
     def __enter__(self) -> Self:
         return self
@@ -959,8 +986,8 @@ class Store:
             del self._pending_upserts[(ti.cls, field, value)]
         return None
 
-    # Commit: _p1_capture (validate, TID, flip state clean, build delta), _run_p2 (backend I/O,
-    # _p2_rollback on failure), _p3_finalize (indexes, fingerprints, last_tid), _deliver.
+    # Commit: _p1_capture (validate, TID, flip state clean, build delta), _start_p2 (backend I/O,
+    # _settle_p2 on failure), _p3_finalize (indexes, fingerprints, last_tid), _deliver.
     def commit(self) -> int | None:
         """Atomically persist all buffered changes; return the new TID, or ``None`` if none.
 
@@ -975,10 +1002,11 @@ class Store:
         capture = self._p1_capture()
         if capture is None:
             return None
+        applied = self._start_p2(capture.batch)
         try:
-            self._run_p2(capture.batch)
+            applied.result()
         except BaseException:
-            self._p2_rollback(capture)
+            self._settle_p2(capture, _outcome_of(applied))
             raise
         return self._p3_finalize(capture)
 
@@ -1065,7 +1093,7 @@ class Store:
                         deletes, encoded.blob_swaps)
 
     def _assert_lease_held(self) -> None:
-        if self._lock is not None and self._lock.lost:
+        if self._superseded or (self._lock is not None and self._lock.lost):
             raise LeaseLostError(
                 "this process lost the single-writer lease (paused too long?); "
                 "another process may own the store now — refusing to write"
@@ -1359,12 +1387,31 @@ class Store:
                            f"principal ({base[0]}), never assigned by hand (R6)")
         return base
 
-    def _run_p2(self, batch: CommitBatch) -> None:
-        """P2: backend I/O on bytes only, off the owner thread."""
-        if self._p2_inline:
+    def _start_p2(self, batch: CommitBatch) -> Future[None]:
+        """P2: backend I/O on bytes only, off the owner thread (already done when inline)."""
+        applied: Future[None] = Future()
+        try:
+            if not self._p2_inline:
+                return self._io_executor().submit(self._backend.apply, batch)
             self._backend.apply(batch)
+        except BaseException as exc:  # noqa: BLE001 - carried by the future, commit() raises it
+            applied.set_exception(exc)
         else:
-            self._io_executor().submit(self._backend.apply, batch).result()
+            applied.set_result(None)
+        return applied
+
+    def _settle_p2(self, capture: _Capture, failure: BaseException | None) -> None:
+        """Bring the engine in line with a P2 the commit could not simply return from.
+
+        An interrupt or a cancelled task ends the wait, not the apply on the IO thread. A batch
+        that became durable is finalized: rolling it back would reuse its TID and the backend
+        would refuse the retry as another writer's.
+        """
+        if failure is None:
+            self._p3_finalize(capture)
+            return
+        self._superseded = self._superseded or isinstance(failure, LeaseLostError)
+        self._p2_rollback(capture)
 
     def _p2_rollback(self, capture: _Capture) -> None:
         """Compensate a failed P2: re-buffer the captured set and reuse the TID (invariant 5).

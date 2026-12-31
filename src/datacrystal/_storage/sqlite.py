@@ -26,6 +26,7 @@ from datacrystal._errors import (
 )
 from datacrystal._ids import FORMAT_VERSION
 from datacrystal._records import crc as _crc
+from datacrystal._storage.fence import refuse_superseded_writer
 from datacrystal._storage.protocol import BootInfo, CommitBatch, StoredBlob, StoredRecord
 
 if TYPE_CHECKING:
@@ -378,6 +379,8 @@ class SqliteBackend:
         conn = self._conn
         conn.execute("BEGIN IMMEDIATE")
         try:
+            row = conn.execute("SELECT value FROM meta WHERE key='next_tid'").fetchone()
+            refuse_superseded_writer(batch, None if row is None else row[0])
             if batch.new_types:
                 conn.executemany(
                     "INSERT INTO types (cid, name, fields) VALUES (?, ?, ?)",

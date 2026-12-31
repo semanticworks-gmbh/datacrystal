@@ -50,25 +50,45 @@ A foreign thread that touches the store or a live entity gets `WrongThreadError`
 TIDs come from a sequence, never from the clock, and a rejected or failed commit leaves no gap.
 
 - **Critical:** yes
-- **Enforced in:** `Store._p1_capture` (validates and encodes before it allocates) and `Store._p2_rollback` (gives the TID back)
+- **Enforced in:** `Store._p1_capture` (validates and encodes before it allocates), `Store._p2_rollback` (gives the TID back), `_outcome_of` (an interrupted commit waits for its write before it settles) and `refuse_superseded_writer` (refuses a TID past the next one)
 - **Check (test):** `test_rejected_commit_consumes_no_tid_and_keeps_the_buffers`
 - **Check (test):** `test_failed_commit_burns_no_tid`
 - **Check (test):** `test_retry_after_failed_p2_reuses_the_first_tid`
+- **Check (test):** `test_commit_after_an_interrupted_durable_commit_takes_the_next_tid`
+- **Check (test):** `test_commit_after_an_interrupted_failed_commit_reuses_the_tid`
+- **Check (test):** `test_batch_past_the_next_tid_is_refused`
 - **Check (fitness):** `test_same_process_replay_is_byte_identical`
 - **Check (fitness):** `test_delta_stream_is_identical_across_hash_seeds`
 - **Removal check:** 2026-12-30, a TID burned on every rejected commit, then the rollback of the TID removed; the checks failed both times
+- **Removal check:** 2026-12-30, `_outcome_of` replaced by a wait that a second Ctrl-C ends; both `test_commit_after_an_interrupted_*` checks failed for two interrupts
+- **Removal check:** 2026-12-30, the comparison weakened to refuse only a lower TID; `test_batch_past_the_next_tid_is_refused` failed on both backends
+- **Limit:** only an interrupt during the write (P2) is covered; one that lands in the owner's own steps right before or after it can still lose the buffered changes or leave the store a TID ahead
 
 ### INV-10 · One writer per store
 
-A second process cannot open the store, and a process that lost the lease refuses to write.
-The second half does not hold yet in one window, see **Known violation**.
+A second process cannot open the store, and of two processes that hold it open after a takeover only one can commit a TID: the other is refused before anything is written and stays refused.
 
 - **Critical:** yes
-- **Enforced in:** `LeaseLock` and `Store._assert_lease_held`
+- **Enforced in:** `LeaseLock` and `Store._assert_lease_held` (the lease), `refuse_superseded_writer`, which both backends run inside their atomic apply (the durable commit itself), and `Store.discard` (does not adopt TIDs that another writer committed)
 - **Check (test):** `test_second_open_fails_loudly_while_the_first_is_open`
 - **Check (test):** `test_lost_lease_is_detected`
 - **Check (test):** `test_commit_after_a_lost_lease_is_refused`
+- **Check (test):** `test_commit_behind_a_new_writer_is_refused_before_the_lease_notices`
+- **Check (test):** `test_records_of_the_new_writer_survive_a_stale_commit`
+- **Check (test):** `test_async_commit_behind_a_new_writer_is_refused`
+- **Check (test):** `test_taker_is_refused_when_the_stale_writer_commits_first`
+- **Check (test):** `test_only_one_of_two_writers_makes_the_first_commit`
+- **Check (test):** `test_refused_commit_stays_refused_on_retry`
+- **Check (test):** `test_refusal_is_final_even_if_the_store_would_accept_the_retry`
+- **Check (test):** `test_discard_does_not_make_a_refused_writer_a_writer_again`
+- **Check (test):** `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer`
 - **Removal check:** 2026-12-30, `Store._assert_lease_held` made a no-op; before `test_commit_after_a_lost_lease_is_refused` existed the whole suite still passed, now that test fails
-- **Limit:** the loss is noticed when the lease is next refreshed, every third of `lock_ttl` (about 3.3 s by default); a commit between the takeover and that refresh still succeeds
-- **Known violation:** such a commit reuses the TID of the new writer's commit and can overwrite its records, and `verify()` reports nothing; reproduced on 2026-12-30 with a writer paused by SIGSTOP and resumed after the takeover, open until the commit itself detects the takeover
-- **Limit:** the memory backend takes no lease
+- **Removal check:** 2026-12-30, the TID comparison in `refuse_superseded_writer` removed; the checks below `test_commit_after_a_lost_lease_is_refused` failed on both backends, except the two that cover `Store._superseded` alone (next two lines)
+- **Removal check:** 2026-12-30, a refused write no longer sets `Store._superseded`; `test_refusal_is_final_even_if_the_store_would_accept_the_retry` failed
+- **Removal check:** 2026-12-30, `Store.discard` no longer sets `Store._superseded`; `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer` failed on both backends
+- **Removal check:** 2026-12-30, a writer paused by SIGSTOP and resumed after the takeover, 12 trials without the comparison and 36 with it; 11 of the 12 resumed writers reused the new writer's TID, then none of the 36
+- **Limit:** the lease notices its loss at the next refresh, every third of `lock_ttl` (about 3.3 s by default); until then a stale writer that commits before the new one does wins, and the new writer is refused although it holds the lease, so it must open the store again
+- **Limit:** the comparison sees TIDs, not writers: a stale writer whose own sequence is ahead (see the limit of INV-5) passes once the new writer has committed exactly up to it
+- **Limit:** only commits are refused; a stale writer can still read, and until it is opened again its reads can mix its own live entities and indexes with the new writer's records
+- **Limit:** the memory backend takes no lease, only the TID comparison protects it
+- **Limit:** a sidecar outside the store (delta log, FTS, Parquet mirror) is not covered; it relies on the watermark it keeps itself
