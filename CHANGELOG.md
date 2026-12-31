@@ -38,6 +38,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   These methods now read their argument first, so an iterable that raises leaves the container unchanged.
 - A list or dict inside a `NamedTuple` field, or inside a tuple that fills a field added to the class, is tracked like any other; before, a change to it was silently not committed, and a frozen owner did not refuse it.
 - `tags.extend(tags)` and `tags += tags` double the list as a builtin one does; before, the list grew without end.
+- The delta log, the Parquet mirror and the full-text index keep their promises through a power loss on macOS too: the manifests of the first two are written with `F_FULLFSYNC`, and the index file sets `PRAGMA fullfsync=ON`.
+  Before, a manifest could name bytes that never landed, and the full-text file could be damaged.
+  Each flush or applied commit costs one to three `F_FULLFSYNC` there (about 4 ms each); a larger `flush_every` on the log and the mirror spreads the cost.
+- `ArrowMirror` syncs a compacted segment before its manifest names it and the segments it replaced are deleted, on every platform.
+  Before, a power loss right after a compaction could lose the mirrored rows.
 - On macOS a power loss can no longer damage a store opened with `durability="interval"`, the default.
   SQLite synced WAL checkpoints with a plain `fsync` there, which the drive may reorder; every connection now sets `PRAGMA checkpoint_fullfsync=ON`, the one of a snapshot or blob stream that outlives its store included.
   A checkpoint costs a few milliseconds more on macOS, a commit between checkpoints costs nothing, and other platforms are unchanged.

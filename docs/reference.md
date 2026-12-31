@@ -1042,6 +1042,7 @@ On a `protected=True` class the natural-key lookup is unfenced by design (ADR-00
 
 `flush_every` below 1 and a `max_segment_bytes` too small to hold one frame raise `DeltaLogConfigError`, as does a directory that is not a delta log or was written by a newer format.
 `flush_every=1` makes the log as durable as the store; `flush_every=N` fsyncs every N deltas, so a crash can lose up to N-1 of them from the log.
+A flush costs two `F_FULLFSYNC` on macOS (about 8 ms), whatever the `durability` of the store.
 
 ### Migrating records
 

@@ -133,8 +133,9 @@ apply-once, gap refusal, and version refusal **in both directions** (§4.5).
 The engine never retains deltas (v1 section 5 stands); `datacrystal.deltalog.DeltaLog` is the consumer that does.
 It rides `store.attach()` like every sidecar, needs no engine change and no new contract version, and uses only the standard library and msgspec, so the core dependency budget is untouched.
 
-- **Storage.** Each flush appends the buffered deltas as length-prefixed frames (`>Q` byte count plus `encode_delta` bytes) to the current segment, which rolls once it passes `max_segment_bytes`.
-- **Commit point.** `manifest.json` (temp file plus `os.replace`) names the durable watermark and the live segments with each one's committed byte length. It is fsynced strictly after the segment bytes, so the watermark never names bytes that did not land (v1 section 4.3).
+- **Storage:** each flush appends the buffered deltas as length-prefixed frames (`>Q` byte count plus `encode_delta` bytes) to the current segment, which rolls once it passes `max_segment_bytes`.
+- **Commit point:** `manifest.json` (temp file plus `os.replace`) names the durable watermark and the live segments with each one's committed byte length.
+  It is fsynced strictly after the segment bytes, with `F_FULLFSYNC` on macOS, so the watermark never names bytes that did not land (v1 section 4.3).
 - **Crash recovery.** A crash mid-flush leaves an unnamed orphan segment or trailing bytes past a named segment's committed length. The next open sweeps the orphans and truncates the trailing bytes, so the log is always an exact gapless commit prefix.
 - **Durability against the store.** With `flush_every=1` the log is as durable as the store. With `flush_every=N` the durable watermark trails the live one by up to N-1 commits, and a crash in that window means a rebuild (the engine refuses a behind-the-watermark re-attach, so `bootstrap()` again).
 - **Replay completeness.** A log that recorded from a fresh store (`watermark == 0` at attach) holds the whole history, and `replay()` plus the reference applier reproduce the committed state (`DeltaLog.replayed_state`). A log that bootstrap-attached to a lived-in store replays only the changes since it joined; a periodic checkpoint that would make it self-contained is a deliberate later enhancement.

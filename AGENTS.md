@@ -75,6 +75,7 @@ shebangs — `rm -rf .venv && uv sync`.
 | `_follower.py` | `datacrystal[follower]` client half: `open_follower`/`Store.follower` over FEDERATION-WIRE-v1; OCC via prior-payload digest. |
 | `_errors.py` | the `DataCrystalError` taxonomy every module raises from (mirrored in `docs/reference.md` `## Errors`). |
 | `_redacted.py` | the ADR-008 R14 redacted twin (`dc.Redacted`): field access raises `ReadDeniedError`, traversal stays graceful. |
+| `_durable.py` | sync order of the files the engine writes itself: segments, then the manifest that names them; `F_FULLFSYNC` on macOS. |
 | `_index_cache.py` | ADR-005 watermark-stamped on-disk index cache — never authoritative, rebuilt on mismatch. |
 | `contract/` | engine-free COMMIT-DELTA-v2 reference applier + codec + byte-pinned replay vectors; normative over prose. |
 | `web/` | `datacrystal[web]`: Pydantic REST boundary, Strawberry GraphQL over pooled per-watermark snapshots (DataLoader, no-N+1), `federation_router`. |
