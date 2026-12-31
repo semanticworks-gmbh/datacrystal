@@ -69,7 +69,7 @@ TIDs come from a sequence, never from the clock, and a rejected or failed commit
 Every in-place change of a list or dict held by an entity field, made through its own methods and operators, is in the store after the next commit, and a committed frozen owner's container raises `FrozenEntityError` and stays unchanged.
 
 - **Critical:** yes
-- **Enforced in:** `PersistentList` and `PersistentDict` (each mutator reads its arguments, then calls `_touch`, then changes itself), `wrap_value` (wraps at every depth, inside a `NamedTuple` too), `_bind_frozen_containers` (at commit) and `Store._resolve` (on load)
+- **Enforced in:** `PersistentList` and `PersistentDict` (each mutator reads and wraps its argument, then calls `_touch`, then changes itself), `wrap_value` (wraps at every depth, inside a `NamedTuple` too), `_bind_frozen_containers` (at commit) and `Store._resolve` (on load)
 - **Check (exhaustive):** `test_no_two_list_changes_are_lost`
 - **Check (exhaustive):** `test_no_two_dict_changes_are_lost`
 - **Check (exhaustive):** `test_no_change_after_a_move_is_lost`
@@ -82,7 +82,8 @@ Every in-place change of a list or dict held by an entity field, made through it
 - **Removal check:** 2026-12-31, before these checks existed the whole suite passed without the tracking of `*=`, `+=`, `|=` or `popitem`
 - **Removal check:** 2026-12-31, each call of `_touch` removed in turn, then `+=` and `|=`, the wrapping of new items per method, the frozen refusal, the binding of frozen containers at commit, the copy for another owner, the wrapping inside a `NamedTuple` and inside a default; the checks failed every time
 - **Removal check:** 2026-12-31, `extend`, a slice assignment, `sort` and `update` changed back to mark the owner before they read their argument; the checks failed all four times
-- **Limit:** the exhaustive scope is every pair of 32 list or 20 dict operations, with and without a commit between, on one small container that is the field itself or sits in a list, a dict, a tuple or a `NamedTuple`; six ways to move a container are followed by one operation each
+- **Removal check:** 2026-12-31, `append`, `insert`, item assignment, `setdefault` and `update` changed back to wrap a value after marking the owner; the checks failed every time
+- **Limit:** the exhaustive scope is every pair of 35 list or 23 dict operations, with and without a commit between, on one small container that is the field itself or sits in a list, a dict, a tuple or a `NamedTuple`; six ways to move a container are followed by one operation each
 - **Limit:** C code that writes into a list without calling its methods is not seen: `heapq` on a field's list, or `list.append(tags, x)`, loses the change and gets past a frozen owner; call `store.mark_dirty()` on the owner, or assign the list again
 - **Limit:** calling `__init__` on a live container is not tracked
 - **Limit:** a list inside a `msgspec.Struct`, or inside a tuple subclass that is no `NamedTuple`, is stored but not wrapped, so a change to it is lost

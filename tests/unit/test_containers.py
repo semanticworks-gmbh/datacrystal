@@ -48,6 +48,29 @@ def _names_with_a_commit_between(store: dc.Store) -> Iterator[str]:
     yield "calcite"
 
 
+class _CommittingList(list[str]):
+    """A list that commits the store after each item it yields."""
+
+    def __init__(self, names: list[str], store: dc.Store) -> None:
+        super().__init__(names)
+        self._store = store
+
+    def __iter__(self) -> Iterator[str]:
+        for name in super().__iter__():
+            yield name
+            self._store.commit()
+
+
+def _key_replacing_in(tags: list[str]) -> Callable[[str], str]:
+    """Return a sort key that replaces the first item of the list it is sorting."""
+
+    def key(tag: str) -> str:
+        tags[0] = "late"
+        return tag
+
+    return key
+
+
 def _key_appending_to(tags: list[str]) -> Callable[[str], str]:
     """Return a sort key that appends to the list it is sorting."""
 
@@ -642,3 +665,34 @@ def test_sort_refuses_a_key_that_changes_the_list() -> None:
 
     with pytest.raises(ValueError, match="modified during sort"):
         tags.sort(key=_key_appending_to(tags))
+
+
+def test_sort_refuses_a_key_that_replaces_an_item() -> None:
+    """Given a mineral with one tag
+    When its tags are sorted by a key that replaces that tag
+    Then ValueError is raised and the replacement is kept
+    """
+    tags = Mineral(qid="Q1", name="quartz", tags=["a"]).tags
+
+    with pytest.raises(ValueError, match="modified during sort"):
+        tags.sort(key=_key_replacing_in(tags))
+
+    assert tags == ["late"]
+
+
+def test_field_assigned_a_list_that_commits_survives_reopen(store_factory: StoreFactory) -> None:
+    """Given a committed cabinet with an empty top
+    When top is assigned a list that commits the store while it is read, committed and reopened
+    Then the cabinet holds the list
+    """
+    store = store_factory()
+    store.root = Cabinet(top=None)
+    store.commit()
+    store.root.top = _CommittingList(["quartz"], store)
+    store.commit()
+    store.close()
+
+    reopened = store_factory()
+
+    assert reopened.root.top == ["quartz"]
+    reopened.close()

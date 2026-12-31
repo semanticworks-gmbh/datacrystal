@@ -10,6 +10,7 @@ Wrapping COPIES: after ``e.tags = data``, mutate through ``e.tags``, not ``data`
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
+from operator import is_not
 from typing import TYPE_CHECKING, Any, Self, SupportsIndex, cast
 
 from datacrystal._errors import FrozenEntityError
@@ -78,13 +79,14 @@ class PersistentList(list[Any]):
         if self._dc_owner is not None:
             touch(self._dc_owner)
 
-    # -- mutators: touch first (may raise), then mutate, wrapping new items --
-    # An argument that runs caller code (an iterable, a sort key) is read BEFORE the touch: a
-    # commit inside it would flip the owner back to CLEAN and the rest of the change would be lost.
+    # -- mutators: read and wrap the argument, touch (may raise), then mutate --
+    # Reading an argument can run caller code (an iterable, a sort key): a commit in there after
+    # the touch would flip the owner back to CLEAN and the rest of the change would be lost.
 
     def append(self, item: object) -> None:
+        wrapped = wrap_value(item, self._dc_owner)
         self._touch()
-        super().append(wrap_value(item, self._dc_owner))
+        super().append(wrapped)
 
     def extend(self, iterable: Iterable[object]) -> None:
         items = [wrap_value(item, self._dc_owner) for item in iterable]
@@ -92,8 +94,9 @@ class PersistentList(list[Any]):
         super().extend(items)
 
     def insert(self, index: SupportsIndex, item: object) -> None:
+        wrapped = wrap_value(item, self._dc_owner)
         self._touch()
-        super().insert(index, wrap_value(item, self._dc_owner))
+        super().insert(index, wrapped)
 
     def remove(self, item: object) -> None:
         self._touch()
@@ -110,8 +113,9 @@ class PersistentList(list[Any]):
     def sort(
         self, *, key: Callable[[Any], SupportsRichComparison] | None = None, reverse: bool = False
     ) -> None:
-        ordered = sorted(self, key=key, reverse=reverse)
-        if len(ordered) != len(self):
+        before = list(self)
+        ordered = sorted(before, key=key, reverse=reverse)
+        if len(before) != len(self) or any(map(is_not, before, self)):
             raise ValueError("list modified during sort")
         self._touch()
         super().__setitem__(slice(None), ordered)
@@ -126,8 +130,9 @@ class PersistentList(list[Any]):
             self._touch()
             super().__setitem__(index, items)
         else:
+            wrapped = wrap_value(value, self._dc_owner)
             self._touch()
-            super().__setitem__(index, wrap_value(value, self._dc_owner))
+            super().__setitem__(index, wrapped)
 
     def __delitem__(self, index: SupportsIndex | slice) -> None:
         self._touch()
@@ -171,11 +176,12 @@ class PersistentDict(dict[Any, Any]):
         if self._dc_owner is not None:
             touch(self._dc_owner)
 
-    # -- mutators: touch first, but after reading an iterable, as in PersistentList --
+    # -- mutators: read and wrap the argument, touch, then mutate, as in PersistentList --
 
     def __setitem__(self, key: object, value: object) -> None:
+        wrapped = wrap_value(value, self._dc_owner)
         self._touch()
-        super().__setitem__(key, wrap_value(value, self._dc_owner))
+        super().__setitem__(key, wrapped)
 
     def __delitem__(self, key: object) -> None:
         self._touch()
@@ -194,16 +200,16 @@ class PersistentDict(dict[Any, Any]):
         super().clear()
 
     def update(self, *args: _UpdateSource, **kwargs: object) -> None:
-        items = dict(*args, **kwargs)
+        items = {key: wrap_value(value, self._dc_owner)
+                 for key, value in dict(*args, **kwargs).items()}
         self._touch()
-        for key, value in items.items():
-            super().__setitem__(key, wrap_value(value, self._dc_owner))
+        super().update(items)
 
     def setdefault(self, key: object, default: object = None) -> Any:  # noqa: ANN401 - public value type is dynamic, as in dict[Any, Any]
         if key in self:
             return self[key]
-        self._touch()
         wrapped = wrap_value(default, self._dc_owner)
+        self._touch()
         super().__setitem__(key, wrapped)
         return wrapped
 

@@ -54,6 +54,19 @@ def _committing(items: list[Any], commit: Commit) -> Iterator[Any]:
         commit()
 
 
+class _CommittingList(list[Any]):
+    """A list that commits after each item of its first read, as one that loads its items."""
+
+    def __init__(self, items: list[Any], commit: Commit) -> None:
+        super().__init__(items)
+        self._commit: Commit | None = commit
+
+    def __iter__(self) -> Iterator[Any]:
+        items = super().__iter__()
+        commit, self._commit = self._commit, None
+        return items if commit is None else _committing(list(items), commit)
+
+
 def _failing(items: list[Any]) -> Iterator[Any]:
     yield from items
     raise LookupError("the source broke off")
@@ -105,6 +118,7 @@ def _merge(container: Any, other: object) -> None:  # noqa: ANN401 - a dict
 LIST_OPERATIONS: dict[str, Operation] = {
     "append": lambda c, _: c.append(4),
     "append a list": lambda c, _: c.append([4]),
+    "append a list that commits": lambda c, commit: c.append(_CommittingList([4], commit)),
     "extend": lambda c, _: c.extend((4, [5])),
     "extend with itself": lambda c, _: c.extend(c),
     "extend, argument commits": lambda c, commit: c.extend(_committing([4, [5]], commit)),
@@ -114,6 +128,7 @@ LIST_OPERATIONS: dict[str, Operation] = {
     "*= 2": lambda c, _: _multiply(c, 2),
     "*= 0": lambda c, _: _multiply(c, 0),
     "insert": lambda c, _: c.insert(0, [4]),
+    "insert a list that commits": lambda c, commit: c.insert(0, _CommittingList([4], commit)),
     "remove": lambda c, _: c.remove(1),
     "pop": lambda c, _: c.pop(),
     "pop(0)": lambda c, _: c.pop(0),
@@ -125,6 +140,9 @@ LIST_OPERATIONS: dict[str, Operation] = {
     "sort, key fails": lambda c, _: c.sort(key=_failing_key),
     "reverse": lambda c, _: c.reverse(),
     "set an item": lambda c, _: _set(c, 0, [4]),
+    "set an item to a list that commits": lambda c, commit: _set(
+        c, 0, _CommittingList([4], commit)
+    ),
     "set past the end": lambda c, _: _set(c, 99, 4),
     "set a slice": lambda c, _: _set(c, slice(0, 1), (4, [5])),
     "set a slice, argument commits": lambda c, commit: _set(
@@ -142,6 +160,9 @@ LIST_OPERATIONS: dict[str, Operation] = {
 DICT_OPERATIONS: dict[str, Operation] = {
     "set a key": lambda c, _: _set(c, "a", 4),
     "set a new key to a list": lambda c, _: _set(c, "c", [4]),
+    "set a key to a list that commits": lambda c, commit: _set(
+        c, "a", _CommittingList([4], commit)
+    ),
     "set an unhashable key": lambda c, _: _set(c, [], 4),
     "delete a key": lambda c, _: _delete(c, "a"),
     "delete a missing key": lambda c, _: _delete(c, "missing"),
@@ -155,12 +176,16 @@ DICT_OPERATIONS: dict[str, Operation] = {
     "update, argument commits": lambda c, commit: c.update(
         _committing([("a", 4), ("c", [5])], commit)
     ),
+    "update to a list that commits": lambda c, commit: c.update(a=_CommittingList([4], commit)),
     "update, argument fails": lambda c, _: c.update(_failing([("a", 4)])),
     "|=": lambda c, _: _merge(c, {"a": 4, "c": [5]}),
     "|=, argument commits": lambda c, commit: _merge(
         c, _committing([("a", 4), ("c", [5])], commit)
     ),
     "setdefault": lambda c, _: c.setdefault("c", [4]),
+    "setdefault to a list that commits": lambda c, commit: c.setdefault(
+        "c", _CommittingList([4], commit)
+    ),
     "setdefault of a known key": lambda c, _: c.setdefault("a", 4),
     "change the first inner list": lambda c, _: _change_inner(c, 0),
     "change the last inner list": lambda c, _: _change_inner(c, -1),

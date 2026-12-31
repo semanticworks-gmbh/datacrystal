@@ -33,6 +33,7 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 ### Fixed
 
 - An in-place change of a list or dict is no longer lost when its argument commits the store half way: `extend`, `+=`, a slice assignment, `update` and `|=` with an iterable that commits, and `sort` with a key that commits.
+  The same holds for a single value, set in a container or assigned to a field, that is a list whose iteration commits.
   Before, the rest of the change stayed in memory only, and the `sort` left an empty list in the store.
   These methods now read their argument first, so an iterable that raises leaves the container unchanged.
 - A list or dict inside a `NamedTuple` field, or inside a tuple that fills a field added to the class, is tracked like any other; before, a change to it was silently not committed, and a frozen owner did not refuse it.

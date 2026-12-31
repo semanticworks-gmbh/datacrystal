@@ -293,9 +293,10 @@ def _entity_new(cls: type, *args: object, **kwargs: object) -> object:
 def _tracked_setattr(self: object, name: str, value: object) -> None:
     # Checks the owner thread (raising BEFORE the mutation lands), flips the
     # state to DIRTY and buffers the entity for commit.
-    touch(self)
+    # Wrapping comes first: it iterates the value, and a commit in there would undo the flip.
     if isinstance(value, (list, dict, tuple)):
         value = wrap_value(value, self)
+    touch(self)
     object.__setattr__(self, name, value)
 
 
