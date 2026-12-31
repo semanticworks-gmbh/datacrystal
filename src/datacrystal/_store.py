@@ -1164,10 +1164,7 @@ class Store:
             if ti.protected:  # collected for the write gate — free in this loop
                 prot_pending.append((oid, obj, ti))
             relevant = {s.name for s in ti.specs if s.indexed or s.unique or s.sorted}
-            if relevant:
-                index_entries.append(
-                    (oid, ti, {name: getattr(obj, name) for name in relevant})
-                )
+            index_entries.append((oid, ti, {name: getattr(obj, name) for name in relevant}))
         prot_deletes = [(oid, ti) for oid, ti, _ in deletes if ti.protected]
         # #110: the eager dangling-ref check (debug/strict_deletes) needs the reverse index built,
         # so force it before the ref-harvest gate; unarmed, the gate below stays lazy (spec §5).

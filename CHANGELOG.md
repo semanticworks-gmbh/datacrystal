@@ -44,6 +44,9 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   Before, a stream over more than 8,192 entities raised `DanglingRefError` for it.
 - An index key goes when the last object that holds it does.
   Before, the live index kept it: a range with a value of another type and an `order_by` after the last `Decimal("NaN")` was removed raised on the store but not on a snapshot, a commit that changed the only number of a `SortedIndex` field to a string raised after it was durable, and an aware `datetime` was refused after the last naive one was gone.
+- `count()`, `query()`, `pluck()` and `query_iter()` see every committed object of a class without an indexed field.
+  Before, objects committed after the first read of the class were missing, also after a reopen, because `index.cache` kept the wrong extent; the same commits were missing from a cached `incoming()`.
+  The first open with this version rebuilds every index once, which repairs existing stores.
 - A read beside a running async commit answers from the last finished commit, on every surface.
   Before, `pluck`, a residual `count` and the first index build of a class could see rows that were not committed, and `query`, `get`, `get_many`, `query_iter` and `Lazy.get()` could raise for an entity the commit was deleting.
   An index or `incoming()` first built in that moment kept the rows of a commit that then failed, or missed those of one that succeeded, until the store was reopened.

@@ -736,8 +736,10 @@ class IndexManager:
             if ci is None:
                 self._invalidate_stale_blob(ti)  # #71: don't let ensure() load a pre-commit blob
                 continue  # not built yet; a later build scans these records
-            maintained = set(_maintained_fields(ti))  # eq fields + unique fields
-            ci.insert(oid, {f: v for f, v in values.items() if f in maintained})
+            if values:
+                ci.insert(oid, values)
+            else:
+                ci.extent.add(oid)  # no indexed field, but count() and query() use the extent
 
     def apply_deletes(self, deletes: list[tuple[int, TypeInfo]]) -> None:
         """P3: drop committed deletions from every already-built index
