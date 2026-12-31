@@ -545,6 +545,7 @@ def test_container_alone_keeps_its_owner_alive_for_commit(store: dc.Store) -> No
     assert tid is not None
 
 
+@pytest.mark.guarantee("INV-7")
 def test_container_mutation_without_the_entity_reference_survives_reopen(
     store_factory: StoreFactory,
 ) -> None:
@@ -571,6 +572,7 @@ def test_container_mutation_without_the_entity_reference_survives_reopen(
     reopened.close()
 
 
+@pytest.mark.guarantee("INV-7")
 def test_list_extended_by_a_committing_iterable_survives_reopen(
     store_factory: StoreFactory,
 ) -> None:
@@ -601,6 +603,7 @@ def test_list_extended_by_itself_is_doubled(tagged_store: dc.Store) -> None:
     assert tagged_store.root.tags == ["c", "a", "b", "c", "a", "b"]
 
 
+@pytest.mark.guarantee("INV-7")
 def test_list_inside_a_named_tuple_survives_reopen(store_factory: StoreFactory) -> None:
     """Given a committed cabinet whose top shelf is a NamedTuple with an empty list
     When "quartz" is appended to that list, committed, and the store reopened

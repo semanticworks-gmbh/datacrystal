@@ -184,6 +184,7 @@ def test_filled_default_list_is_tracked_like_any_list(store_factory: StoreFactor
     third.close()
 
 
+@pytest.mark.guarantee("INV-7")
 def test_list_in_a_filled_tuple_default_is_tracked(store_factory: StoreFactory) -> None:
     """Given a V1 quartz read through a class that adds a field defaulting to a tuple with a list
     When "druse" is appended to that list, committed, and the store reopened

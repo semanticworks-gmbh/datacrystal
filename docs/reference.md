@@ -295,6 +295,7 @@ They behave like normal lists/dicts, plus:
 
 One semantic to know: **assignment copies.**
 Containers are by-value parts of their owner — after `e.tags = data`, mutate through `e.tags`; later changes to the original `data` object do not reach the entity.
+Tracking sees the container's own methods and operators; `heapq.heappush(e.tags, x)` writes past them, so call `store.mark_dirty(e)` afterwards or the change is lost.
 (They also round-trip by value: two entities sharing one list become two lists after reopen.)
 
 ## What can be persisted
