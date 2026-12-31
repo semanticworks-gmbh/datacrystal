@@ -90,6 +90,8 @@ Every in-place change of a list or dict held by an entity field, made through it
 - **Limit:** a commit from the `__eq__`, `__hash__` or `__index__` of an item, key or index, run by the change itself, can still lose that change
 - **Limit:** a frozen entity's containers can be changed until its first commit
 - **Limit:** a change to an entity read before `store.discard()` is not promised to be committed
+- **Limit:** on a follower, a change to an entity that an accepted `commit()` already sent is silently not sent, whether made in place or by assignment, and the next `commit()` returns `None`; read the entity again after each commit
+- **Limit:** a `bytearray` is no list or dict: a change inside one is not tracked, assign it again
 
 ### INV-10 · One writer per store
 
