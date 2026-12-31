@@ -11,8 +11,10 @@ The planner resolves indexed predicates to bitmaps and runs the rest as a residu
 
 from __future__ import annotations
 
+import math
 import operator
 from collections.abc import Callable, Iterable
+from decimal import Decimal
 from itertools import islice
 from typing import TYPE_CHECKING, Any, cast
 
@@ -25,6 +27,17 @@ if TYPE_CHECKING:
 
 _ORDER_BY_PAIR_SIZE = 2  # (field, direction)
 _ORDERINGS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
+
+
+def is_nan(value: object) -> bool:
+    """Report whether ``value`` is a NaN, which equals nothing: not even itself."""
+    return (value.is_nan() if isinstance(value, Decimal)
+            else isinstance(value, float) and math.isnan(value))
+
+
+def is_unordered(value: object) -> bool:
+    """Report whether ``value`` has no place in an order: ``None`` and a float NaN sort last."""
+    return value is None or (isinstance(value, float) and math.isnan(value))
 
 
 class Condition:
@@ -137,7 +150,10 @@ class Pred(Condition):
         into.add(self.cls)
 
     def evaluate(self, obj: object) -> bool:
-        actual = getattr(obj, self.field)
+        return self.matches(getattr(obj, self.field))
+
+    def matches(self, actual: object) -> bool:
+        """Compare one field value with the literal."""
         op = self.op
         if op == "==":
             return actual == self.value
@@ -149,7 +165,7 @@ class Pred(Condition):
             return self._contains(actual)
         if op == "startswith":
             return isinstance(actual, str) and actual.startswith(self.value)
-        return self._ordered(actual)
+        return self._ordered(cast("SupportsRichComparison | None", actual))
 
     def _contains(self, actual: object) -> bool:
         """Match a needle against a multi-valued (list) field or a scalar string field.
@@ -263,13 +279,13 @@ def order_by_values(
 ) -> list[int]:
     """Sort ``matched`` OIDs by ``value_of(oid)`` for an order_by on a non-indexed field (#25).
 
-    NULLs go last. ``matched`` MUST already be ascending-OID so the stable sort keeps OID order
-    within equal values (deterministic paging).
+    NULLs and NaN go last. ``matched`` MUST already be ascending-OID so the stable sort keeps OID
+    order within equal values (deterministic paging).
     """
     present: list[int] = []
     absent: list[int] = []
     for oid in matched:
-        (absent if value_of(oid) is None else present).append(oid)
+        (absent if is_unordered(value_of(oid)) else present).append(oid)
     present.sort(key=value_of, reverse=descending)
     return present + absent
 
@@ -398,7 +414,8 @@ class FieldExpr:
         return Pred(self.cls, self.name, ">=", value)
 
     def in_(self, values: Iterable[object]) -> Pred:
-        return Pred(self.cls, self.name, "in", tuple(values))
+        """Match any of ``values``. NaN is dropped: Python's ``in`` would match the same object."""
+        return Pred(self.cls, self.name, "in", tuple(v for v in values if not is_nan(v)))
 
     def contains(self, substring: str) -> Pred:
         """Substring match (exact, case-sensitive). On an indexed field the

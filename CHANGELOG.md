@@ -51,6 +51,16 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - On macOS a power loss can no longer damage a store opened with `durability="interval"`, the default.
   SQLite synced WAL checkpoints with a plain `fsync` there, which the drive may reorder; every connection now sets `PRAGMA checkpoint_fullfsync=ON`, the one of a snapshot or blob stream that outlives its store included.
   A checkpoint costs a few milliseconds more on macOS, a commit between checkpoints costs nothing, and other platforms are unchanged.
+- `== None` and `.in_([..., None])` on a field that is only `dc.Unique` find the entities without a value.
+  Before, every read surface returned none of them, because the unique map leaves `None` out.
+- A float NaN in an indexed field no longer spoils its answers: a range on a `SortedIndex` leaves it out, `== NaN` matches nothing, and `order_by` puts it last with the NULLs.
+  Before, one NaN misplaced the sorted run, so a range could return wrong entities.
+- A condition on a reference gives one answer on every read surface.
+  Before, `query()` and `query_iter()` compared a `dc.Lazy` handle by object identity, so `F.locality == mine` found nothing where `count()`, `pluck()` and a snapshot found the match, and `!=` found everything; a list of references did not match in `count()` and `pluck()` either.
+  A `dc.Ref`, as `pluck()` returns it, a snapshot view and a `dc.Redacted` twin now name their record in a condition too, and `store.incoming()` takes a twin.
+- A value in a condition compares by the form it is stored in on every read surface: a tuple as the list, an `Enum` member, a `UUID` or a `timedelta` as the plain value, and a NaN inside a list or dict equals nothing.
+  Before, `query()` found the live entity that was given such a value and `count()` did not.
+- An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).

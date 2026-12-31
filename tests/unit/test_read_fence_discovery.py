@@ -145,6 +145,12 @@ def _referrer_corpus(store: dc.Store) -> Specimen:
     return target
 
 
+def _owner_only_target(store: dc.Store) -> int:
+    """Commit the referrer corpus and return the OID of its target, readable by OWNER and ROOT."""
+    with store.acting_as(OWNER):
+        return store.store(_referrer_corpus(store))
+
+
 class _CountingBackend:
     """The counting-storage-wrapper idiom (fitness #19 pattern).
 
@@ -367,6 +373,33 @@ class TestIncomingDecodeLevelFilter:
         with store.acting_as(OUTSIDER):
             result = store.incoming(target)
         assert [x.tag for x in result] == ["log"]
+
+    def test_twin_of_a_denied_target_has_the_readable_referrers(self, store: dc.Store) -> None:
+        """Given the redacted twin a member got for an owner-only target
+        When the member asks for its incoming referrers, live and through a snapshot
+        Then both name the shared note and the log
+        """
+        ref = dc.Ref(_owner_only_target(store))
+        with store.acting_as(MEMBER), store.snapshot() as snapshot:
+            [twin] = store.get_many([ref])
+            live = store.incoming(twin)
+            frozen = snapshot.incoming(ref)
+        assert isinstance(twin, dc.Redacted)
+        assert [x.tag for x in live] == ["v-note", "log"]
+        assert [x.tag for x in frozen] == ["v-note", "log"]
+
+    def test_condition_on_a_twin_finds_the_readable_referrer(self, store: dc.Store) -> None:
+        """Given the redacted twin a member got for an owner-only target
+        When the logs about that twin are queried and counted
+        Then both find the one log
+        """
+        ref = dc.Ref(_owner_only_target(store))
+        with store.acting_as(MEMBER):
+            [twin] = store.get_many([ref])
+            logs = store.query(dc.fields(FieldLog).about == twin)
+            count = store.count(dc.fields(FieldLog).about == twin)
+        assert [x.tag for x in logs] == ["log"]
+        assert count == 1
 
     def test_anonymous_sees_only_the_unprotected_referrer(self, store: dc.Store) -> None:
         """Given a target with a team-shared note, an owner-only note and an unprotected log

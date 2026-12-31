@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pyroaring import BitMap64
 
-from datacrystal._conditions import And, Condition, Or, Pred
+from datacrystal._conditions import And, Condition, Or, Pred, is_nan, is_unordered
 from datacrystal._entity import TypeInfo
 from datacrystal._errors import (
     MixedTemporalIndexError,
@@ -184,7 +184,7 @@ class ClassIndexes:
         """
         for field in self.sorted_fields:
             self.sorted_keys[field] = _sorted_run(
-                field, (k for k in self.eq[field] if k is not None)
+                field, (k for k in self.eq[field] if not is_unordered(k))
             )
         self._building = False
 
@@ -298,11 +298,12 @@ class ClassIndexes:
             self.unique[field][value] = oid
 
     def _enter_sorted_run(self, field: str, value: SupportsRichComparison | None) -> None:
-        # a new key on a sorted field enters the sorted run (None never does);
+        # a new key on a sorted field enters the sorted run (None and NaN never do: a NaN
+        # compares False with every key, so one in the run would misplace the bisect);
         # a bulk build defers the insort to finalize_build() (O(K^2) → one sort).
         # A datetime field mixing naive and aware values is rejected before
         # insort's comparison fails (#106 / ADR-004 §4).
-        if field not in self.sorted_fields or value is None or self._building:
+        if field not in self.sorted_fields or value is None or is_unordered(value) or self._building:
             return
         run = self.sorted_keys[field]
         if run:
@@ -375,7 +376,7 @@ class ClassIndexes:
             ci.unique[field] = dict(items)
         for field in ci.sorted_fields:
             ci.sorted_keys[field] = _sorted_run(
-                field, (k for k in ci.eq[field] if k is not None)
+                field, (k for k in ci.eq[field] if not is_unordered(k))
             )
         # Defer the O(corpus) _last_values reconstruction to the first write (#12
         # Design A): a read-only reopen never pays it; the first insert()/remove()
@@ -771,10 +772,11 @@ def _range_slice(
     """Return the OIDs whose SortedIndex ``field`` key satisfies ``op value`` (ADR-004, #18).
 
     Bisect the sorted run and union the matching eq postings.
-    None is never in the run, and a None bound matches nothing, as in :meth:`Pred.evaluate`.
+    None and NaN are never in the run, and as a bound they match nothing, as in
+    :meth:`Pred.evaluate`.
     """
     acc = BitMap64()
-    if value is None:
+    if value is None or is_unordered(value):
         return acc
     keys = ci.sorted_keys[field]
     postings = ci.eq[field]
@@ -848,6 +850,28 @@ def _plan_list_field(cond: Pred, ci: ClassIndexes) -> _Planned:
     return None, cond
 
 
+def _holders(postings: dict[Any, BitMap64], value: object) -> BitMap64:
+    """Return a fresh bitmap of the OIDs that hold ``value``.
+
+    A NaN key is found by object identity, yet NaN equals nothing.
+    """
+    found = None if is_nan(value) else postings.get(value)
+    return BitMap64() if found is None else found.copy()
+
+
+def _unique_holders(cond_field: str, value: object, ci: ClassIndexes) -> BitMap64:
+    """Return the OIDs that hold ``value`` in a pure-Unique field.
+
+    The map leaves ``None`` out, because it never collides, so its holders are the rest of the
+    extent.
+    """
+    holder = ci.unique[cond_field]
+    if value is None:
+        return ci.extent - BitMap64(holder.values())
+    oid = None if is_nan(value) else holder.get(value)
+    return BitMap64() if oid is None else BitMap64([oid])
+
+
 def _plan_eq_indexed(cond: Pred, ci: ClassIndexes) -> _Planned | None:
     """Answer ``cond`` from the eq postings of an Index / SortedIndex field, or ``None``."""
     if cond.op in _ORDERING_OPS and cond.field in ci.sorted_fields:
@@ -859,14 +883,11 @@ def _plan_eq_indexed(cond: Pred, ci: ClassIndexes) -> _Planned | None:
     if cond.field in ci.list_fields:
         return _plan_list_field(cond, ci)
     if cond.op == "==":
-        postings = ci.eq[cond.field].get(cond.value)
-        return (postings.copy() if postings is not None else BitMap64()), None
+        return _holders(ci.eq[cond.field], cond.value), None
     if cond.op == "in":
         acc = BitMap64()
         for value in cond.value:
-            postings = ci.eq[cond.field].get(value)
-            if postings is not None:
-                acc |= postings
+            acc |= _holders(ci.eq[cond.field], value)
         return acc, None
     if cond.op in _STRING_MATCH_OPS:
         # KICKOFF M4: string matching on an indexed field iterates
@@ -887,20 +908,16 @@ def _plan_unique_only(cond: Pred, ci: ClassIndexes) -> _Planned | None:
     distinct keys (O(distinct), no record load).
     A Unique+Index or Unique+SortedIndex field is in ``ci.eq`` and takes the other path.
     """
-    holder = ci.unique[cond.field]
     if cond.op == "==":
-        oid = holder.get(cond.value)
-        return (BitMap64([oid]) if oid is not None else BitMap64()), None
+        return _unique_holders(cond.field, cond.value, ci), None
     if cond.op == "in":
         acc = BitMap64()
         for value in cond.value:
-            oid = holder.get(value)
-            if oid is not None:
-                acc.add(oid)
+            acc |= _unique_holders(cond.field, value, ci)
         return acc, None
     if cond.op in _STRING_MATCH_OPS:
         acc = BitMap64()
-        for key, oid in holder.items():
+        for key, oid in ci.unique[cond.field].items():
             if _matches_string_key(cond.op, cond.value, key):
                 acc.add(oid)
         return acc, None
@@ -968,13 +985,22 @@ def plan(cond: Condition, ci: ClassIndexes) -> tuple[BitMap64 | None, Condition 
     return None, cond
 
 
+def _unordered_tail(postings: dict[Any, BitMap64], matched: BitMap64) -> BitMap64:
+    """Return the ``matched`` OIDs whose key is None or NaN: last in both directions."""
+    tail = BitMap64()
+    for key, posting in postings.items():
+        if is_unordered(key):
+            tail |= posting
+    return tail & matched
+
+
 def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
                     descending: bool) -> list[int]:
     """Order ``matched`` OIDs by an **indexed** ``field`` straight from its postings (#25).
 
     No record decode: a ``SortedIndex`` field's keys are already sorted (ADR-004), any other
     indexed field sorts its distinct keys once.
-    NULLs sort last, and OIDs ascend within a key, the tiebreak offset paging requires.
+    NULLs and NaN sort last, and OIDs ascend within a key, the tiebreak offset paging requires.
     """
     postings = ci.eq[field]
     if field in ci.sorted_fields:
@@ -982,13 +1008,11 @@ def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
         if descending:
             keys.reverse()
     else:
-        keys = sorted((k for k in postings if k is not None), reverse=descending)
+        keys = sorted((k for k in postings if not is_unordered(k)), reverse=descending)
     out: list[int] = []
     for key in keys:
         out.extend(postings[key] & matched)
-    none_posting = postings.get(None)
-    if none_posting is not None:
-        out.extend(none_posting & matched)  # NULLs last, both directions
+    out.extend(_unordered_tail(postings, matched))
     return out
 
 
@@ -998,7 +1022,7 @@ def windowed_index_order(ci: ClassIndexes, matched: BitMap64, field: str,
 
     With a ``limit`` it stops after ``offset + limit`` OIDs, O(offset + limit + keys_touched).
     The order equals :func:`order_via_index` sliced, without touching keys past the window.
-    NULLs come last, reached only if non-None keys leave the window unfilled.
+    NULLs and NaN come last, reached only if ordered keys leave the window unfilled.
     """
     if limit is None:  # no window to stop at → the full order, offset-sliced
         ordered = order_via_index(ci, matched, field, descending)
@@ -1009,15 +1033,13 @@ def windowed_index_order(ci: ClassIndexes, matched: BitMap64, field: str,
         keys: Iterator[Any] = (reversed(ci.sorted_keys[field]) if descending
                                else iter(ci.sorted_keys[field]))
     else:
-        keys = iter(sorted((k for k in postings if k is not None), reverse=descending))
+        keys = iter(sorted((k for k in postings if not is_unordered(k)), reverse=descending))
     out: list[int] = []
     for key in keys:
         out.extend(postings[key] & matched)
         if len(out) >= stop:
             return out[offset:stop]
-    none_posting = postings.get(None)
-    if none_posting is not None and len(out) < stop:
-        out.extend(none_posting & matched)  # NULLs last, only if the window needs them
+    out.extend(_unordered_tail(postings, matched))  # reached only if the window needs them
     return out[offset:stop]
 
 

@@ -121,6 +121,7 @@ class Mineral:
     A bad index type is rejected at `@dc.entity` definition, not first `commit()`.
   - `dc.Unique` — unique secondary key (e.g. URIs, slugs, external ids, acquisition timestamps).
     Duplicates are rejected at commit (`UniqueViolationError`); `None` never collides (SQL-NULL-style).
+    `field == None` finds every entity without a value, while `store.get(cls, field=None)` is always `None`, since `None` is no key.
     A `datetime`/`date` is a valid unique key — `store.get(cls, ts=…)` looks it up by value (aware datetimes by UTC instant).
     A `Unique` field cannot be a list (a multi-valued field has no single key).
   - `dc.SortedIndex` — a scalar field that answers **range** queries (`>=`, `>`, `<=`, `<`, `between`) and `order_by` from a sorted index, plus `==`/`.in_()` (it is an index).
@@ -393,6 +394,12 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
 
 - Operators on class-level fields: `==`, `!=`, `<`, `<=`, `>`, `>=`, `.in_([...])`, `.contains("sub")`, `.startswith("pre")`; combine with `&`, `|`, `~`.
   **Parenthesize predicates** — `&` binds tighter than `==` (you get a helpful `QueryError` if you forget).
+  Every read surface gives the same answer for a condition, with or without an index; only `query()` and `query_iter()` evaluate a residual on the live instance, buffered edits included.
+- **A reference compares by the entity it points to**, whatever stands on either side: the entity, a `dc.Lazy` handle, a `dc.Ref` or a snapshot view (`F.locality == azurite_mine`, `.in_([...])`, and lists of references with `==`).
+  An entity that was never stored matches nothing.
+- **A value compares by the form it is stored in**: a tuple equals the list, and an `Enum` member, a `UUID` or a `timedelta` equals the plain value its record holds.
+  NaN equals nothing, inside a list or dict neither.
+  Do not order by a `timedelta` or compare it with `<` or `>`: a record holds a string that does not sort by duration, so only a live, never reopened entity answers such a range.
 - Every read API takes an entity class **or** a Condition (symmetry, 2026-06-12): `query(Mineral)` hydrates the **full extent** — the expensive shape, same cost as any non-indexed predicate; prefer `count()`/`pluck()` when you don't need live entities.
 - **`dc.Condition`** — The query AST a read takes in place of an entity class; `dc.fields(C)` comparisons and `&`, `|`, `~` build it.
 - `query()`/`pluck()` (and `snap.query()`/`snap.all()`) take `limit=`/`offset=` to window the result.
@@ -400,7 +407,7 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   A residual predicate must decode-to-filter first, so there the window only trims the materialized result (it cannot prune the scan).
   Order is deterministic (ascending OID): `query(C, limit=k) == query(C)[:k]`.
 - `query()`/`pluck()` (and `snap.query()`/`snap.all()`) take `order_by=(field, "asc"|"desc")` (a bare `field` means ascending; `field` is `EntityClass.f`, `dc.fields(C).f`, or a name str).
-  It sorts the **whole** match set before the window — **NULLs sort last**, and ties break on **ascending OID** so `limit`/`offset` paging is deterministic (`page1 + page2 == query(...)[:n]`).
+  It sorts the **whole** match set before the window — **NULLs and float NaN sort last**, and ties break on **ascending OID** so `limit`/`offset` paging is deterministic (`page1 + page2 == query(...)[:n]`).
   An indexed sort field is ordered **straight from the index** — a `dc.SortedIndex` field (below) is the cheap path; **an un-indexed sort field must decode that field for every match first**, the same O(matches) scan a non-indexed predicate already pays, so it cannot beat the full scan.
   Mark a field `dc.SortedIndex` if you page by it often.
   (Multi-valued/list fields can't be a sort key.)
