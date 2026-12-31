@@ -2356,9 +2356,10 @@ class Store:
     def query_iter(self, target: type | Condition) -> Iterator[Any]:
         """Iterate the committed result set of :meth:`query` chunk by chunk, in bounded memory.
 
-        It hydrates exactly like ``query()`` and reads committed state at iteration time. The peak
-        live set is O(chunk); the owner guard is re-asserted on every pull. On ``protected=True``
-        the principal in effect at call time is captured (ADR-008 W3-2), so a stream opened inside
+        It hydrates like ``query()`` and reads committed state at iteration time: an entity whose
+        deletion was committed before its chunk loads is left out. A chunk of large records holds
+        fewer; the owner guard is re-asserted on every pull. On ``protected=True`` the principal
+        in effect at call time is captured (ADR-008 W3-2), so a stream opened inside
         ``acting_as(agent)`` keeps that view after the scope exits.
         """
         self._enter()
@@ -2376,18 +2377,45 @@ class Store:
         candidate, residual = self._candidates(ti, ci, cond, principal)
         live_cond = stored_condition(residual) if residual is not None else None
         oids = list(candidate)
-        for start in range(0, len(oids), _RAW_CHUNK):
+        planned_at = self._last_tid
+        reached = 0
+        while reached < len(oids):
             self._guard()  # ADR-001: re-assert before hydrating each new chunk
-            # _get_many_unchecked hydrates one chunk: candidates were filtered above under the
-            # CAPTURED principal (ADR-008 W3-2), and a checked get_many() would re-check under the
-            # ambient one if acting_as() has exited. Reassigning `chunk` each round lets the
-            # previous chunk be collected (the O(chunk) bound).
-            chunk = self._get_many_unchecked(oids[start:start + _RAW_CHUNK])
+            if self._last_tid != planned_at:  # the loop body may have deleted what is to come
+                extent = self._index.ensure(ti).extent
+                oids, reached = [oid for oid in oids[reached:] if oid in extent], 0
+                planned_at = self._last_tid
+            # _load_chunk loads without a permission check: candidates were filtered above under
+            # the CAPTURED principal (ADR-008 W3-2), and a checked get_many() would re-check under
+            # the ambient one if acting_as() has exited.
+            chunk = self._load_chunk(oids, reached)
+            reached += len(chunk)
             if live_cond is not None:
-                chunk = [o for o in chunk if live_cond.evaluate(o)]
-            for obj in chunk:
+                chunk = deque(o for o in chunk if live_cond.evaluate(o))
+            while chunk:  # popped, so that this chunk is gone before the next one loads
                 self._guard()  # ADR-001: re-assert on EVERY __next__
-                yield obj
+                yield chunk.popleft()
+
+    def _load_chunk(self, oids: list[int], start: int) -> deque[Any]:
+        """Hydrate the next chunk of ``oids``: ``_RAW_CHUNK`` entities, or fewer large ones.
+
+        Storage tells a record's size only by loading it, so the chunk is read in batches that
+        grow while the average seen so far fits what is left of ``_CHUNK_BYTES``.
+        """
+        chunk: deque[Any] = deque()
+        room, loaded, batch = _CHUNK_BYTES, 0, 1
+        end = min(start + _RAW_CHUNK, len(oids))
+        while start < end and room > 0:
+            part = oids[start:min(start + batch, end)]
+            start += len(part)
+            missing = [oid for oid in part if self._registry.get(oid) is None]
+            cache = self._committed().load_many(missing) if missing else {}
+            chunk.extend(self._load_oid(oid, cache) for oid in part)
+            loaded += len(cache)
+            room -= sum(len(record.payload) for record in cache.values())
+            fitting = room * loaded // max(_CHUNK_BYTES - room, 1) if loaded else batch * 4
+            batch = max(1, min(fitting, batch * 4, _MAX_BATCH))
+        return chunk
 
     # -- engine internals ----------------------------------------------------
 
@@ -3102,6 +3130,8 @@ class Store:
 
 
 _RAW_CHUNK = 8192  # records per load_many in decode-level scans (peak-RAM bound)
+_CHUNK_BYTES = 8 << 20  # payload bytes per query_iter chunk; records of up to 1 KiB fill _RAW_CHUNK
+_MAX_BATCH = 500  # as many as SQLite loads per statement, so smaller batches would cost more
 
 
 class _RawView:

@@ -415,7 +415,7 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   An indexed sort field is ordered **straight from the index** — a `dc.SortedIndex` field (below) is the cheap path; **an un-indexed sort field must decode that field for every match first**, the same O(matches) scan a non-indexed predicate already pays, so it cannot beat the full scan.
   Mark a field `dc.SortedIndex` if you page by it often.
   (Multi-valued/list fields can't be a sort key.)
-- **`store.query_iter(target)`** streams matching entities **chunk by chunk** for bounded memory — walk millions of matches without materializing the whole list (`query()`'s eager complement; `count()`/`pluck()` stay the decode-level options).
+- **`store.query_iter(target)`** streams matching entities **chunk by chunk** for bounded memory (up to 8,192 entities a chunk, fewer once their records pass 8 MiB; eagerly referenced entities are not counted) — walk millions of matches without materializing the whole list (`query()`'s eager complement; `count()`/`pluck()` stay the decode-level options).
   It reads committed state at iteration time and re-checks the owner thread on every pull, so a foreign thread or a closed store stops it mid-stream.
 - **`store.explain(target)`** (also on snapshots) returns the deterministic `dc.QueryPlan`: which part answers from bitmaps, what evaluates as Python residual, and over how many candidates — `query()` hydrates at most `plan.candidates`.
   There are exactly **two planning rules and never an optimizer** (`==`/`.in_()` on indexed fields → bitmaps; the rest → residual); when a question needs a real query planner, hand `mirror.table(...)` to DuckDB — that tier owns clever.
@@ -1060,7 +1060,7 @@ On a `protected=True` class the natural-key lookup is unfenced by design (ADR-00
 - On a `protected=True` class the candidates are intersected with the principal's readable OIDs before any window, order or hydration (ADR-008 R12), so a denied row never reaches the result.
 - `pluck(C, "name")` returns values and `pluck(cond, "a", "b")` tuples; references come back as `Ref` tokens for `get_many`.
   It windows like `query`, and the sort field need not be projected. `pluck(C, "_dc_owner")` stays legal because it reveals labels only of rows the caller can read.
-- `query_iter` yields the identical committed result set one chunk at a time with bounded memory, hydrating exactly as `query()` does, and reads committed state at iteration time.
+- `query_iter` yields the identical committed result set one chunk at a time with bounded memory, hydrating exactly as `query()` does, and reads committed state at iteration time: an entity whose deletion was committed before its chunk loads is left out.
   The owner guard is re-asserted on every pull, so a foreign thread or closed store stops the stream.
   The session principal is captured at call time, so a stream opened inside `acting_as(agent)` keeps `agent`'s view after the scope exits.
 

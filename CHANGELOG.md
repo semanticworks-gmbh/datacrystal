@@ -38,6 +38,10 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- `query_iter()` limits a chunk in bytes as well: up to 8,192 entities as before, but no more records once they pass 8 MiB.
+  Before, 3,000 records of 100 KB were all loaded for the first pull.
+- `query_iter()` leaves out an entity whose deletion was committed before its chunk loads.
+  Before, a stream over more than 8,192 entities raised `DanglingRefError` for it.
 - An index key goes when the last object that holds it does.
   Before, the live index kept it: a range with a value of another type and an `order_by` after the last `Decimal("NaN")` was removed raised on the store but not on a snapshot, a commit that changed the only number of a `SortedIndex` field to a string raised after it was durable, and an aware `datetime` was refused after the last naive one was gone.
 - A read beside a running async commit answers from the last finished commit, on every surface.
