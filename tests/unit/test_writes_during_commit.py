@@ -444,3 +444,109 @@ def test_value_too_large_set_during_the_write_does_not_fail_that_commit(
     assert store.last_tid == 1
     store.root.year = 1999
     assert runner.run(_commit_result(debug_cabinet.astore)) == 2
+
+
+# -- a blob assigned during the write -----------------------------------------------
+
+
+def _label_chunks() -> list[bytes]:
+    return [b"az", b"urite"]
+
+
+def _new_photo(kind: str) -> bytes | None:
+    """Return the azurite photo in one of the forms a blob field accepts, or None for no photo."""
+    photos: dict[str, object] = {
+        "bytes": b"azurite",
+        "source": dc.BlobSource(7, _label_chunks),
+        "nothing": None,
+    }
+    return cast("bytes | None", photos[kind])
+
+
+def _replace_photo(photo: bytes | None, store: dc.Store) -> None:
+    store.root.photo = photo
+
+
+def _stored_photo(store_factory: StoreFactory) -> bytes | None:
+    """Open the store again and read the photo of its root picture."""
+    with store_factory() as reopened:
+        handle = cast("dc.BlobHandle | None", reopened.root.photo)
+        return None if handle is None else handle.bytes()
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored"), [("bytes", b"azurite"), ("source", b"azurite"), ("nothing", None)]
+)
+def test_photo_assigned_during_the_write_is_stored_by_the_next_commit(
+    runner: asyncio.Runner, debug_cabinet: _Cabinet, store_factory: StoreFactory,
+    kind: str, stored: bytes | None,
+) -> None:
+    """Given a picture whose photo is being written
+    When a task assigns another photo, or None, during the write
+    Then the picture keeps it, the next commit is TID 2, and a reopened store reads it
+    """
+    store = debug_cabinet.store
+    photo = _new_photo(kind)
+
+    runner.run(_while_writing(debug_cabinet, partial(_replace_photo, photo)))
+
+    assert store.root.photo is photo
+    assert store.commit() == 2
+    store.close()
+    assert _stored_photo(store_factory) == stored
+
+
+def test_photo_assigned_during_a_failing_write_is_stored_by_the_retry(
+    runner: asyncio.Runner, debug_cabinet: _Cabinet, store_factory: StoreFactory
+) -> None:
+    """Given a picture whose photo is being written, by a write that will fail
+    When a task assigns another photo during the write, and the commit runs again
+    Then a reopened store reads the other photo
+    """
+    debug_cabinet.photo.fails = True
+
+    runner.run(_while_writing(debug_cabinet, partial(_replace_photo, b"azurite")))
+    debug_cabinet.store.commit()
+    debug_cabinet.store.close()
+
+    assert _stored_photo(store_factory) == b"azurite"
+
+
+def _set_year(store: dc.Store) -> None:
+    store.root.year = 1999
+
+
+def test_photo_becomes_a_handle_although_another_field_changes_during_the_write(
+    runner: asyncio.Runner, debug_cabinet: _Cabinet
+) -> None:
+    """Given a picture whose photo is being written
+    When a task sets only its year during the write
+    Then the photo is a handle that reads the written bytes
+    """
+    runner.run(_while_writing(debug_cabinet, _set_year))
+
+    assert debug_cabinet.store.root.photo.bytes() == b"topaz"
+
+
+def _retouch(store: dc.Store) -> None:
+    photo = store.root.photo
+    photo[:] = b"azurite"
+    store.root.photo = photo
+
+
+def test_bytearray_retouched_and_assigned_again_during_the_write_is_stored(
+    runner: asyncio.Runner, cabinet: _Cabinet, store_factory: StoreFactory
+) -> None:
+    """The field holds the same object as before, with other bytes.
+
+    Given a picture whose photo, a bytearray, is being written
+    When a task changes that bytearray and assigns it again, and the store commits
+    Then a reopened store reads the changed bytes
+    """
+    cabinet.store.root = Picture(cast("bytes", bytearray(b"topaz")))
+
+    runner.run(_while_writing(cabinet, _retouch))
+    cabinet.store.commit()
+    cabinet.store.close()
+
+    assert _stored_photo(store_factory) == b"azurite"

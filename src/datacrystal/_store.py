@@ -202,6 +202,27 @@ class _Root:
     value: Any = None
 
 
+class _BlobSwap(NamedTuple):
+    """One raw blob value that a commit wrote, to be swapped for a readable handle in P3."""
+
+    obj: Any
+    field: str
+    written: object
+    blob_oid: int
+    size: int
+    digest: bytes
+
+    def is_outdated(self) -> bool:
+        """Report whether a task has assigned the field again since P1, for the next commit.
+
+        A ``bytearray`` can be changed in place and assigned again, so on a dirty object it counts
+        as new.
+        """
+        return getattr(self.obj, self.field) is not self.written or (
+            isinstance(self.written, bytearray) and state_of(self.obj) == STATE_DIRTY
+        )
+
+
 class _EncodedBatch:
     """What P1's encode step collects: record payloads, new type rows and out-of-line blobs."""
 
@@ -216,8 +237,7 @@ class _EncodedBatch:
         # Streamed blobs (ADR-007 §4): (oid, size, hash, open_chunks) — the bytes are NOT
         # resident; they fill a zeroblob cell in P2.
         self.stream_data: list[tuple[int, int, bytes, Callable[[], Iterable[bytes]]]] = []
-        # (obj, field, blob_oid, size, hash) — applied in P3 after durability.
-        self.blob_swaps: list[tuple[Any, str, int, int, bytes]] = []
+        self.blob_swaps: list[_BlobSwap] = []  # applied in P3 after durability
 
 
 class _Capture:
@@ -245,7 +265,7 @@ class _Capture:
                  flipped: list[tuple[int, Any, int]],
                  delta: dict[str, Any] | None,
                  deletes: list[tuple[int, TypeInfo, Any | None]],
-                 blob_swaps: list[tuple[Any, str, int, int, bytes]],
+                 blob_swaps: list[_BlobSwap],
                  births: dict[int, _Birth], actor: int, at: int) -> None:
         self.tid = tid
         self.batch = batch
@@ -254,8 +274,7 @@ class _Capture:
         self.flipped = flipped  # (oid, obj, state before the P1 flip)
         self.delta = delta  # COMMIT-DELTA-v2 map; built only when consumers watch
         self.deletes = deletes  # (oid, ti, live instance or None) — ADR-003
-        # (obj, field, blob_oid, size, hash): swap each committed streamed-write
-        # source to a readable BlobHandle in P3, AFTER durability (ADR-007 §4).
+        # Swapped to readable BlobHandles in P3, AFTER durability (ADR-007 §4).
         self.blob_swaps = blob_swaps
         self.births = births  # the write gate's baselines, needed again if P2 fails
         self.actor = actor  # the audit stamps, for a consumer that attaches while P2 runs
@@ -1593,12 +1612,15 @@ class Store:
         # the live field to a readable BlobHandle, as store.get returns it, so
         # .size/.hash/.bytes()/open_blob work without a reopen (ADR-007 §4). Untracked
         # (set_field) — this is the post-commit rehydration, not a mutation.
-        for obj, field, boid, size, digest in capture.blob_swaps:
+        for swap in capture.blob_swaps:
+            if swap.is_outdated():
+                continue
             # engine-only BlobHandle constructor (users never call _bind)
             # a protected owner's handle re-gates .bytes() like a hydrated one (ADR-008 W4-3)
-            owner_oid = oid_of(obj) if type_info(obj).protected else None
-            handle = BlobHandle._bind(boid, size, digest, self, owner_oid=owner_oid)
-            set_field(obj, field, handle)
+            owner_oid = oid_of(swap.obj) if type_info(swap.obj).protected else None
+            handle = BlobHandle._bind(swap.blob_oid, swap.size, swap.digest, self,
+                                      owner_oid=owner_oid)
+            set_field(swap.obj, swap.field, handle)
         if self._debug:
             # A blob-bearing entity's stored payload carries the real blob OID but the sweep
             # recomputes a content-only (oid-0) descriptor, so fingerprint it through the same
@@ -3469,7 +3491,7 @@ def _note_streamed_swaps(
     values: list[Any],
     blob_positions: frozenset[int],
     payload: bytes,
-    blob_swaps: list[tuple[Any, str, int, int, bytes]],
+    blob_swaps: list[_BlobSwap],
 ) -> None:
     """Record the raw-bytes and streamed-source fields of one encoded entity for the P3 swap.
 
@@ -3485,7 +3507,7 @@ def _note_streamed_swaps(
         for i in swap_positions:
             tok = cast("BlobToken", decoded[i])  # the field's BLOB_EXT descriptor
             blob_swaps.append(
-                (obj, ti.field_names[i], tok.blob_oid, tok.size, tok.hash)
+                _BlobSwap(obj, ti.field_names[i], values[i], tok.blob_oid, tok.size, tok.hash)
             )
 
 

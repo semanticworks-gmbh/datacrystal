@@ -63,6 +63,8 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
     Before, the second delete made every later commit raise an internal error while a consumer was attached, and an edit or an upsert made the next commit raise `DeletedEntityError`.
   - Deleting a new object during a write that then fails cancels its insert; before, later commits raised the same internal error.
   - A list element added to an indexed field is found once its own commit is done; before, the index, and `index.cache`, could hold it without a commit.
+  - A value assigned to a `dc.Blob` field whose earlier value is being written stays, and the next commit stores it.
+    Before, the end of the running commit put the earlier value back and the new one was lost without an error.
   - A consumer attached during the write gets the delta of that commit; before, it was detached at the next one.
 - A read beside a running async commit answers from the last finished commit, on every surface.
   Before, `pluck`, a residual `count` and the first index build of a class could see rows that were not committed, and `query`, `get`, `get_many`, `query_iter` and `Lazy.get()` could raise for an entity the commit was deleting.
