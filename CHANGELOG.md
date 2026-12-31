@@ -32,6 +32,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- An in-place change of a list or dict is no longer lost when its argument commits the store half way: `extend`, `+=`, a slice assignment, `update` and `|=` with an iterable that commits, and `sort` with a key that commits.
+  Before, the rest of the change stayed in memory only, and the `sort` left an empty list in the store.
+  These methods now read their argument first, so an iterable that raises leaves the container unchanged.
+- A list or dict inside a `NamedTuple` field, or inside a tuple that fills a field added to the class, is tracked like any other; before, a change to it was silently not committed, and a frozen owner did not refuse it.
+- `tags.extend(tags)` and `tags += tags` double the list as a builtin one does; before, the list grew without end.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).

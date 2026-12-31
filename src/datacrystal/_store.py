@@ -2986,6 +2986,8 @@ class Store:
                  for k, v in cast("dict[Any, object]", value).items()),
                 owner=owner,
             )
+        if isinstance(value, tuple):  # a dataclass default or a glue result: a record has none
+            return wrap_value(value, owner)
         return value
 
     def __repr__(self) -> str:
