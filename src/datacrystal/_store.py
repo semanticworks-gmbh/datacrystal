@@ -162,13 +162,14 @@ class _Birth(NamedTuple):
 class _InFlight:
     """An async commit between P1 and P3, while the loop runs other tasks."""
 
-    __slots__ = ("applied", "at_turn_end", "capture", "view")
+    __slots__ = ("applied", "at_turn_end", "capture", "deleted", "view")
 
     def __init__(self, capture: _Capture, applied: Future[None],
                  at_turn_end: Callable[[Callable[[], object]], object]) -> None:
         self.capture = capture
         self.applied = applied
         self.at_turn_end = at_turn_end  # the loop's call_soon
+        self.deleted = frozenset(oid for oid, _, _ in capture.deletes)
         self.view: StorageReadView | None = None  # the state before the commit, while a task reads
 
     def unpin(self) -> None:
@@ -223,11 +224,14 @@ class _Capture:
     """Everything P1 hands to P2/P3 — and enough to compensate a failed P2."""
 
     __slots__ = (
+        "actor",
+        "at",
         "batch",
         "births",
         "blob_swaps",
         "deletes",
         "delta",
+        "failure",
         "flipped",
         "index_entries",
         "ref_entries",
@@ -242,7 +246,7 @@ class _Capture:
                  delta: dict[str, Any] | None,
                  deletes: list[tuple[int, TypeInfo, Any | None]],
                  blob_swaps: list[tuple[Any, str, int, int, bytes]],
-                 births: dict[int, _Birth]) -> None:
+                 births: dict[int, _Birth], actor: int, at: int) -> None:
         self.tid = tid
         self.batch = batch
         self.index_entries = index_entries
@@ -254,7 +258,10 @@ class _Capture:
         # source to a readable BlobHandle in P3, AFTER durability (ADR-007 §4).
         self.blob_swaps = blob_swaps
         self.births = births  # the write gate's baselines, needed again if P2 fails
+        self.actor = actor  # the audit stamps, for a consumer that attaches while P2 runs
+        self.at = at
         self.settled = False  # P3 or the rollback ran; a read may do that before the commit does
+        self.failure: BaseException | None = None  # what P3 raised, for the commit to raise
 
 
 class _CommitAttempt:
@@ -906,9 +913,14 @@ class Store:
             return False
         ci = self._index.ensure(ti)
         oid = ci.unique[field].get(value)
-        if oid is None or oid in self._deleted:
+        if oid is None:
             return False
         return self._delete_oid(self._registry.get(oid), oid, ti)
+
+    def _is_being_deleted(self, oid: int) -> bool:
+        """Report whether a delete of ``oid`` is buffered, or being written by an async commit."""
+        flight = self._in_flight
+        return oid in self._deleted or (flight is not None and oid in flight.deleted)
 
     def _delete_instance(self, obj: object) -> bool:
         _require_entity(obj)
@@ -942,6 +954,8 @@ class Store:
         self._dirty.pop(oid, None)  # ADR-003 precedence: the delete wins
         if obj is not None:
             set_state(obj, STATE_DELETED)
+        if self._is_being_deleted(oid):
+            return False  # an instance read since: its record goes already, once is enough
         self._deleted[oid] = (ti, obj)
         return True
 
@@ -1008,7 +1022,7 @@ class Store:
         if self._cid_by_typename.get(ti.typename) is not None:
             ci = self._index.ensure(ti)
             oid = ci.unique[field].get(value)
-            if oid is not None and oid not in self._deleted:
+            if oid is not None and not self._is_being_deleted(oid):
                 # The LOOKUP is read-unfenced by design (ADR-008 W3-3): a filtered lookup would
                 # duplicate-then-collide. The RETURN is fenced (W4-6): a committed survivor the
                 # principal cannot READ is denied, failing closed on absent labels too. The write
@@ -1125,9 +1139,10 @@ class Store:
             for oid, cid, payload in encoded.records
         ]
         batch = self._build_batch(tid, records, encoded, deletes)
+        actor, at = self.principal.uid, self._clock()
         delta = (
             build_delta(tid, records, encoded.new_types, self._root_oid, priors, delete_ops,
-                        actor=self.principal.uid, at=self._clock())
+                        actor=actor, at=at)
             if self._consumers
             else None
         )
@@ -1138,7 +1153,7 @@ class Store:
         births, self._births = self._births, {}  # a failed P2 puts them back
         self._cancelled_new.clear()  # the cancelled inserts are final once a commit captured
         return _Capture(tid, batch, index_entries, ref_entries, flipped, delta,
-                        deletes, encoded.blob_swaps, births)
+                        deletes, encoded.blob_swaps, births, actor, at)
 
     def _assert_lease_held(self) -> None:
         if self._superseded or (self._lock is not None and self._lock.lost):
@@ -1163,8 +1178,12 @@ class Store:
             ti = type_info(obj)
             if ti.protected:  # collected for the write gate — free in this loop
                 prot_pending.append((oid, obj, ti))
-            relevant = {s.name for s in ti.specs if s.indexed or s.unique or s.sorted}
-            index_entries.append((oid, ti, {name: getattr(obj, name) for name in relevant}))
+            values = {s.name: getattr(obj, s.name) for s in ti.specs
+                      if s.indexed or s.unique or s.sorted}
+            for name, value in values.items():
+                if isinstance(value, list):  # P3 must not see what a task appends during P2
+                    values[name] = list(cast("list[Any]", value))
+            index_entries.append((oid, ti, values))
         prot_deletes = [(oid, ti) for oid, ti, _ in deletes if ti.protected]
         # #110: the eager dangling-ref check (debug/strict_deletes) needs the reverse index built,
         # so force it before the ref-harvest gate; unarmed, the gate below stays lazy (spec §5).
@@ -1479,10 +1498,14 @@ class Store:
         self._settle_in_flight()
 
     def _settle_in_flight(self) -> None:
-        """Wait for a running async P2 and finish that commit; its own task then only returns."""
+        """Wait for a running async P2 and finish that commit; its own task then only returns.
+
+        What P3 raises belongs to that commit, whose task raises it, and not to this caller.
+        """
         flight = self._in_flight
         if flight is not None:
-            self._settle_p2(flight.capture, _outcome_of(flight.applied))
+            with suppress(Exception):
+                self._settle_p2(flight.capture, _outcome_of(flight.applied))
 
     def _release_in_flight(self) -> None:
         flight, self._in_flight = self._in_flight, None
@@ -1497,9 +1520,15 @@ class Store:
         would refuse the retry as another writer's.
         """
         if capture.settled:  # a read or a sync commit on the loop finished it already
+            if capture.failure is not None:
+                raise capture.failure
             return
         if failure is None:
-            self._p3_finalize(capture)
+            try:
+                self._p3_finalize(capture)
+            except BaseException as exc:
+                capture.failure = exc
+                raise
             return
         self._superseded = self._superseded or isinstance(failure, LeaseLostError)
         self._p2_rollback(capture)
@@ -1514,7 +1543,11 @@ class Store:
         self._release_in_flight()
         self._alloc._next_tid = capture.tid  # gapless TID reuse, invariant 5
         for oid, obj, prior in capture.flipped:
-            if prior == STATE_NEW:
+            if oid in self._deleted:  # a task deleted it during P2, and the delete wins
+                if prior == STATE_NEW:  # no record ever existed, as in _delete_oid
+                    del self._deleted[oid]
+                    self._cancelled_new[oid] = obj
+            elif prior == STATE_NEW:
                 set_state(obj, STATE_NEW)
                 self._dirty.pop(oid, None)  # racing write during failed P2
                 self._new[oid] = obj
@@ -1549,7 +1582,10 @@ class Store:
                 set_state(live, STATE_DELETED)
             self._registry.discard(oid)
             self._fingerprints.pop(oid, None)
-        self._pending_upserts.clear()  # the committed unique map takes over
+            self._dirty.pop(oid, None)  # an edit made during P2: the delete wins (ADR-003)
+        # The committed unique map takes over, except for what a task upserted during P2.
+        self._pending_upserts = {key: obj for key, obj in self._pending_upserts.items()
+                                 if state_of(obj) == STATE_NEW}
         if self._prestamp_labels:  # protected NEW records only; nothing to do otherwise
             for oid, _, _ in capture.flipped:
                 self._prestamp_labels.pop(oid, None)
@@ -1571,13 +1607,7 @@ class Store:
             # records keep the cheap stored-crc.
             flipped_by_oid = {oid: obj for oid, obj, _ in capture.flipped}
             for rec in capture.batch.records:
-                obj = flipped_by_oid.get(rec.oid)
-                if obj is not None and self._blob_positions(type_info(obj)):
-                    self._fingerprints[rec.oid] = _crc(
-                        self._fingerprint_payload(obj, type_info(obj))
-                    )
-                else:
-                    self._fingerprints[rec.oid] = _crc(rec.payload)
+                self._fingerprints[rec.oid] = self._fingerprint_of(rec, flipped_by_oid[rec.oid])
         if capture.delta is not None:
             self._deliver(capture.delta)
         return capture.tid
@@ -1598,6 +1628,16 @@ class Store:
             if not isinstance(exc, Exception):
                 raise  # an interrupt
             logger.warning("indexes_dropped", extra={"error": type(exc).__name__})
+
+    def _fingerprint_of(self, rec: StoredRecord, obj: object) -> int:
+        """Return the debug fingerprint of a record just written from ``obj``."""
+        ti = type_info(obj)
+        if not self._blob_positions(ti):
+            return _crc(rec.payload)
+        try:
+            return _crc(self._fingerprint_payload(obj, ti))
+        except Exception:  # noqa: BLE001 - whatever a task wrote during P2, this commit is durable
+            return -1  # equals no crc, so the next commit takes the entity as changed
 
     def _deliver(self, delta: dict[str, Any]) -> None:
         """Hand the now-durable commit's delta to every attached consumer,
@@ -1848,7 +1888,24 @@ class Store:
             )
         if any(existing is consumer for existing in self._consumers):
             raise DataCrystalError("this consumer is already attached")
+        if self._in_flight is not None and self._in_flight.capture.delta is None:
+            self._in_flight.capture.delta = self._delta_in_flight(self._in_flight.capture)
         self._consumers.append(consumer)
+
+    def _delta_in_flight(self, capture: _Capture) -> dict[str, Any]:
+        """Build the delta of a commit that started unwatched, for a consumer attached since.
+
+        The priors are still there: :meth:`_committed` reads the state before that commit.
+        """
+        batch = capture.batch
+        priors = self._committed().load_many([*(rec.oid for rec in batch.records), *batch.deletes])
+        root_oid = batch.meta["root_oid"]
+        return build_delta(
+            batch.tid, batch.records, batch.new_types, int(root_oid) if root_oid else None,
+            {rec.oid: priors[rec.oid].payload for rec in batch.records if rec.oid in priors},
+            [(oid, priors[oid].cid, priors[oid].payload) for oid in batch.deletes],
+            actor=capture.actor, at=capture.at,
+        )
 
     def detach(self, consumer: DeltaConsumer) -> None:
         """Detach a previously attached delta consumer.

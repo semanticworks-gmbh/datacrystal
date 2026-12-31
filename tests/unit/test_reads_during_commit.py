@@ -8,7 +8,6 @@ finished the commit. The first must answer as before the commit, the second as a
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
@@ -19,6 +18,7 @@ import pytest
 import datacrystal as dc
 from datacrystal._storage.sqlite import SqliteBackend, SqliteReadView
 from tests.conftest import Locality
+from tests.unit._parked_photo import ParkedPhoto
 
 StoreFactory = Callable[[], dc.Store]
 
@@ -42,33 +42,12 @@ class CabinetNote:
     kind: Annotated[str, dc.Index] = "misc"
 
 
-class _ParkedPhoto:
-    """A photo whose second read, the one inside the write, waits until the test lets it go on."""
-
-    def __init__(self) -> None:
-        self.reads = 0
-        self.writing = threading.Event()
-        self.release = threading.Event()
-        self.fails = False
-
-    def chunks(self) -> Iterable[bytes]:
-        """Yield the photo; the write is the second reader."""
-        self.reads += 1
-        if self.reads == 2:
-            self.writing.set()
-            if not self.release.wait(timeout=10):
-                raise TimeoutError("the test forgot to release the write")
-            if self.fails:
-                raise OSError("injected write fault")
-        return [b"topaz"]
-
-
 class _Cabinet(NamedTuple):
     """An async cabinet with one buffered commit: S2 renamed, S3 deleted, S4 and a note added."""
 
     store: dc.Store
     astore: dc.AsyncStore
-    photo: _ParkedPhoto
+    photo: ParkedPhoto
 
 
 def _labels(specimens: Iterable[Specimen | None]) -> str:
@@ -157,10 +136,10 @@ def cabinet(runner: asyncio.Runner, store_factory: StoreFactory) -> Iterator[_Ca
         first.commit()
     store = store_factory()
     astore = runner.run(_wrap(store))
-    photo = _ParkedPhoto()
+    photo = ParkedPhoto()
     _specimen(store, "S2").name = "malachite"
     store.store(Specimen(label="S4", name="topaz", locality=dc.Lazy.of(_alps(store)),
-                         photo=cast("bytes", dc.BlobSource(5, photo.chunks))))
+                         photo=photo.source()))
     store.store(CabinetNote(text="topaz added"))
     store.delete(Specimen, label="S3")
     yield _Cabinet(store, astore, photo)
@@ -295,10 +274,10 @@ class _CountedView(SqliteReadView):
 
 async def _views_after_a_read_beside_a_write(backend: _ViewCountingBackend) -> tuple[int, int]:
     """Read twice in one loop turn while a write is parked; return the views a turn later."""
-    photo = _ParkedPhoto()
+    photo = ParkedPhoto()
     astore = dc.AsyncStore(dc.Store._from_backend(backend))
     astore.store(Specimen(label="S1", name="quartz",
-                          photo=cast("bytes", dc.BlobSource(5, photo.chunks))))
+                          photo=photo.source()))
     commit = asyncio.create_task(astore.commit())
     await asyncio.to_thread(photo.writing.wait, 10)
     astore.pluck(Specimen, "name")

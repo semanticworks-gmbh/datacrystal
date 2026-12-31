@@ -94,6 +94,7 @@ hatch, not a session rewrite.
   The owner's connection does not give it that: during the write it sees the uncommitted rows, and after it the rows of a commit the indexes do not know yet.
   The first read in a turn of the loop therefore pins a storage read view ([ADR-002](ADR-002-storage-read-views.md)) and every read of that turn uses it; a commit that nobody reads beside pays nothing.
   If the view already shows the commit, only P3 is missing: the read runs it first, delta delivery included, and the awaiting `commit()` then just returns its TID.
+  An error of P3 belongs to that commit: `commit()` raises it, also when a read ran the P3, and the read answers.
   The view is closed at the end of the turn, because one held at every COMMIT keeps SQLite from resetting its WAL, which then grows without bound.
   A synchronous `commit()` or `discard()` on the same store first waits for the async commit it overtakes and finishes it.
 - **Submit pump**: The owner runs pending `submit` closures whenever it next calls into the store, or explicitly via `run_pending`; under `aopen()` the loop is woken instead.

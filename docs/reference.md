@@ -528,6 +528,7 @@ store.close()
   Concurrent `commit()` calls serialize on an internal lock.
 - A read while a commit is in flight answers from the last finished commit, never from rows still being written; once the write is durable, the next read finishes the commit first.
   Live instances show their buffered edits as always.
+  A delete that is being written counts like a buffered one: deleting again returns `False`, an edit of the object is dropped, and `upsert()` of its key inserts a new object.
   The first such read in a turn of the loop opens a storage view, about 0.1 ms on SQLite.
 - The asyncio doctrine, documented from day one (ADR-001): **a critical section is the code between awaits.**
   Mutate-and-commit with no `await` in between, or wrap the scope in `transaction()`.
@@ -683,13 +684,14 @@ store.attach(consumer)                          # 2. ride the stream from there
 ```
 
 - `attach()` requires `consumer.watermark == store.last_tid`: deltas are **not retained**, a consumer that is behind (or ahead — a store restored from backup) must rebuild from a snapshot.
+  One attached while an async commit is being written gets that commit's delta too.
   This is by design: sidecars are rebuildable derived data, always.
 - Update ops carry the record's **prior payload**, so index-shaped consumers un-index old values without ever reading the store; `store.delete()` emits **delete tombstones** (`payload` nil, `prior` = the last payload) through the same channel.
 - Every v2 delta carries the **audit stamps** `actor` (the committing principal's uid, `0` = anonymous — see [Actors and principals](#actors-and-principals)) and `at` (int ns, an engine-internal clock; TID stays the only ordering truth).
   Stamps are metadata, never data: derived state and replay digests are stamp-independent by construction.
   **The caveat that makes "pure audit" honest**: with no consumer attached, *nothing records the actor* — deltas are built only while watched and never retained, so where audit matters, attach a `DeltaLog` at store creation; `log.replay()` then answers "who changed what, when" from watermark 0.
 - A consumer that raises is **detached** with a `ConsumerDetachedWarning` — the commit stays durable, the store stays healthy, the sidecar rebuilds and re-attaches.
-  Under `-W error` the warning raises out of `commit()` after the commit is durable, and consumers later in the attach order miss that delta.
+  Under `-W error` the warning raises out of that commit's `commit()` after it is durable, and consumers later in the attach order miss that delta.
 - Writing a consumer?
   Implement the `dc.DeltaConsumer` protocol (a `watermark` property plus `apply(delta)`); `store.attach(consumer)` then rides it on the stream. `datacrystal.testing.check_delta_consumer(factory, content=...)` certifies an implementation against every contract obligation (idempotency, ordering, gap/version refusal, prior-based un-indexing); `datacrystal.testing.CountingConsumer` is the minimal reference implementation, `datacrystal/contract/applier.py` the normative one.
 

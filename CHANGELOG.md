@@ -54,6 +54,13 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - A value that cannot be an index key (a dict, a tuple, a nested list, `Decimal("sNaN")`) in an indexed field is refused with a `TypeError` before the TID is allocated.
   Before, the commit raised after it was durable or, with no index built yet, went through; from the next open on every read of the class raised.
 - Any other error while the indexes take in a durable commit drops them for a rebuild and logs `indexes_dropped`; the commit succeeds and consumers get its delta.
+- An error raised after an async commit became durable, such as a `ConsumerDetachedWarning` under `-W error`, always reaches the task that awaits the commit, and no other caller.
+- Changes made on the loop while an async commit is written:
+  - An object whose delete is being written is treated like one with a buffered delete: a second `delete()` returns `False`, an edit is dropped, and `upsert()` of its key inserts a new object.
+    Before, the second delete made every later commit raise an internal error while a consumer was attached, and an edit or an upsert made the next commit raise `DeletedEntityError`.
+  - Deleting a new object during a write that then fails cancels its insert; before, later commits raised the same internal error.
+  - A list element added to an indexed field is found once its own commit is done; before, the index, and `index.cache`, could hold it without a commit.
+  - A consumer attached during the write gets the delta of that commit; before, it was detached at the next one.
 - A read beside a running async commit answers from the last finished commit, on every surface.
   Before, `pluck`, a residual `count` and the first index build of a class could see rows that were not committed, and `query`, `get`, `get_many`, `query_iter` and `Lazy.get()` could raise for an entity the commit was deleting.
   An index or `incoming()` first built in that moment kept the rows of a commit that then failed, or missed those of one that succeeded, until the store was reopened.
