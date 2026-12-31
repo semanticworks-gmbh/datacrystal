@@ -38,6 +38,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   These methods now read their argument first, so an iterable that raises leaves the container unchanged.
 - A list or dict inside a `NamedTuple` field, or inside a tuple that fills a field added to the class, is tracked like any other; before, a change to it was silently not committed, and a frozen owner did not refuse it.
 - `tags.extend(tags)` and `tags += tags` double the list as a builtin one does; before, the list grew without end.
+- A damaged `index.cache` is rebuilt from the records, as documented: the file now starts with a checksum.
+  Before, a damaged file that still decoded gave wrong answers or a `ValueError` on every open, and a power loss can leave one because the cache is never synced.
+  A cache written by an earlier version is ignored once and rebuilt.
+- An `index.cache` at another watermark than its store is deleted at open.
+  Before, a store that went back (a power loss, a restored backup) and then reached the watermark of the old cache with other commits could answer queries for the lost ones.
 - The delta log, the Parquet mirror and the full-text index keep their promises through a power loss on macOS too: the manifests of the first two are written with `F_FULLFSYNC`, and the index file sets `PRAGMA fullfsync=ON`.
   Before, a manifest could name bytes that never landed, and the full-text file could be damaged.
   Each flush or applied commit costs one to three `F_FULLFSYNC` there (about 4 ms each); a larger `flush_every` on the log and the mirror spreads the cost.

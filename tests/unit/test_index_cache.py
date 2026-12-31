@@ -7,6 +7,7 @@ whose index markers no longer match the live class (never authoritative).
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -500,3 +501,62 @@ def test_datetime_index_is_reconstructed_from_the_cache_not_rebuilt(
 
     assert built == []
     reopened.close()
+
+
+# -- a cache the engine must not believe -------------------------------------------
+
+
+@pytest.fixture
+def cabinet_with_a_damaged_cache(cached_cabinet_of_six_rocks: Path) -> Path:
+    """Return the six-rock cabinet after one byte of its index cache changed: r5 reads r9."""
+    cache = cached_cabinet_of_six_rocks / "index.cache"
+    cache.write_bytes(cache.read_bytes().replace(b"r5", b"r9"))
+    return cached_cabinet_of_six_rocks
+
+
+@pytest.fixture
+def cabinet_back_at_the_watermark_of_its_cache(tmp_path: Path) -> Path:
+    """Return a cabinet that lost its second commit and made another one in its place.
+
+    The index cache was written after the lost commit (rock "lost"), the store then went back one
+    commit, as after a power loss or a restore, and a writer committed the rock "kept" and died.
+    """
+    path, crashed = tmp_path / "cabinet", tmp_path / "crashed"
+    with dc.Store.open(path) as s:
+        s.store(Rock(name="first"))
+        s.commit()
+    shutil.copy(path / "data.sqlite", tmp_path / "one_commit.sqlite")
+    with dc.Store.open(path) as s:
+        s.store(Rock(name="lost"))
+        s.commit()
+        s.count(F.name == "lost")
+    shutil.copy(tmp_path / "one_commit.sqlite", path / "data.sqlite")
+    with dc.Store.open(path) as s:
+        s.store(Rock(name="kept"))
+        s.commit()
+        shutil.copytree(path, crashed, ignore=shutil.ignore_patterns("used.lock", "*-shm"))
+    return crashed
+
+
+def test_damaged_cache_is_rebuilt_from_the_records(cabinet_with_a_damaged_cache: Path) -> None:
+    """Given a cabinet whose index cache was damaged but still decodes
+    When it is reopened and the rock r5 is looked up by its unique name
+    Then the rock is found
+    """
+    with dc.Store.open(cabinet_with_a_damaged_cache) as reopened:
+        found = reopened.get(Rock, name="r5")
+
+    assert found is not None
+
+
+def test_cache_of_a_lost_commit_does_not_answer_for_the_commit_that_took_its_tid(
+    cabinet_back_at_the_watermark_of_its_cache: Path,
+) -> None:
+    """Given a cabinet whose second commit was lost and replaced after the index cache was written
+    When it is reopened and the rock of the replacing commit is looked up
+    Then the rock is found
+    """
+    with dc.Store.open(cabinet_back_at_the_watermark_of_its_cache) as reopened:
+        found = reopened.get(Rock, name="kept")
+
+    assert found is not None
