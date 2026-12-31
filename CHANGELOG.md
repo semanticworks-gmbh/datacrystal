@@ -30,6 +30,12 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - Public annotations narrowed from `Any` to `object`, a Protocol or a concrete type (#192): for example `Store.store`, `delete`, `upsert`, `get_many`, `AsyncStore`, `open_follower(client: HttpClient | None)`, the `Snapshot.bootstrap` of the consumers, the `**open_kwargs` of `create_app` and the return of `from_pydantic`, now `T` for a `cls: type[T]`; runtime behaviour is unchanged.
 - `HttpClient` (the protocol of the follower's `client=`) is exported from `datacrystal` and `StoreOpenOptions` (the `**open_kwargs` of `create_app` and `store_lifespan`) from `datacrystal.web`, so a caller can name both without importing a private module (#192).
 
+- **The store is owned through a kernel lock on `used.lock` (`flock`) instead of a heartbeat file**, so ownership no longer depends on time and no refresh thread runs.
+  A paused owner now keeps the store until it resumes or is killed; before, another process took it over after `2 * lock_ttl` (20 s by default).
+  `used.lock` stays in the directory after a close, emptied, and a commit raises `LeaseLostError` when the file was removed or replaced under the open store.
+  `StoreLockedError` names the holder's host beside its pid, and `stale_lease_reclaimed` carries only a `reason`.
+  `lock_ttl` is still accepted and only judges the timestamp of a process on datacrystal up to 0.10.0, so a rolling deploy from there refuses whichever version opens second; for the way back see the [reference](docs/reference.md#concurrency-primitives).
+
 ### Fixed
 
 - An in-place change of a list or dict is no longer lost when its argument commits the store half way: `extend`, `+=`, a slice assignment, `update` and `|=` with an iterable that commits, and `sort` with a key that commits.
@@ -61,9 +67,12 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - A value in a condition compares by the form it is stored in on every read surface: a tuple as the list, an `Enum` member, a `UUID` or a `timedelta` as the plain value, and a NaN inside a list or dict equals nothing.
   Before, `query()` found the live entity that was given such a value and `count()` did not.
 - An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
+- Two processes that find the store of a dead writer at the same instant can no longer both open it.
+- A store opens again at once after its writer was killed, also while the dead process is not reaped yet and after a container restart with the same hostname and pid, which waited up to 20 s before.
+- A child made with `os.fork()` can no longer commit to the store it inherited, where the commit hung or could write beside its parent; it raises `LeaseLostError`, and closing the inherited store leaves the parent's ownership alone.
 - A store opened by a relative path keeps working after the process changes its directory; before, `snapshot()` and sometimes `close()` failed.
-- A writer paused past its lease can no longer overwrite the records of the process that took the store over.
-  Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
+- Of two processes that hold one store open, for example after a pause of the first on 0.10.0, the late one can no longer overwrite the records of the other.
+  Before, its commit reused the other writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).
   Closing a stale store leaves the new writer's `index.cache` alone.
 - A commit interrupted while it writes (Ctrl-C, or a cancelled `await store.commit()`) now waits for the write to end, however often it is interrupted, and then keeps or rolls back according to its outcome.

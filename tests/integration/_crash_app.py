@@ -17,7 +17,7 @@ from collections import Counter
 from typing import Annotated
 
 import datacrystal as dc
-from tests.integration._crash_support import ack, emit_report, open_store_when_lease_is_stale
+from tests.integration._crash_support import ack, emit_report
 
 
 @dc.entity
@@ -48,7 +48,7 @@ def write(path: str) -> None:
 
 def verify(path: str) -> None:
     """Reopen the killed store and report what survived."""
-    store = open_store_when_lease_is_stale(path)
+    store = dc.Store.open(path, cache_index=False)
     rows = store.query(dc.fields(Row).batch >= 0)
     counts = Counter(r.batch for r in rows)
     max_present = max(counts, default=-1)

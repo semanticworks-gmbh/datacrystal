@@ -26,7 +26,7 @@ from collections.abc import Iterator
 from typing import Annotated
 
 import datacrystal as dc
-from tests.integration._crash_support import ack, emit_report, open_store_when_lease_is_stale
+from tests.integration._crash_support import ack, emit_report
 
 
 @dc.entity
@@ -71,7 +71,7 @@ def write(path: str, mode: str = "whole") -> None:
 
 def verify(path: str) -> None:
     """Reopen the killed store and report which surviving scans lost or tore their blob."""
-    store = open_store_when_lease_is_stale(path)
+    store = dc.Store.open(path, cache_index=False)
     scans = store.query(dc.fields(Scan).batch >= 0)
     by_batch = {s.batch: s for s in scans}
     max_present = max(by_batch, default=-1)

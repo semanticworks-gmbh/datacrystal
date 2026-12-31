@@ -520,7 +520,7 @@ class Store:
             self._restore_prestamp_labels(oid, new_entity)
         self._refresh_from_backend()
         # A TID this store never allocated is another writer's: adopting its sequence would let
-        # this one commit without the lease (invariant 10). A follower never commits locally.
+        # this one commit without the lock (invariant 10). A follower never commits locally.
         if self._alloc.tid_watermark > first_unallocated_tid:
             self._superseded = True
         return self._last_tid
@@ -644,7 +644,7 @@ class Store:
              principal: Principal | None = None) -> Store:
         """Open (creating if needed) the store directory at ``path``.
 
-        The directory holds ``data.sqlite`` and the lease ``used.lock`` (``StoreLockedError``).
+        The directory holds ``data.sqlite`` and the lock ``used.lock`` (``StoreLockedError``).
         ``durability`` is the fsync triad: ``"commit"``, ``"interval"`` (default), ``"never"``.
         ``debug`` fingerprints live entities per commit; ``strict_deletes`` is the ADR-003 check.
         ``cache_index`` writes the index sidecar (ADR-005); ``lazy_timeout`` demotes idle handles.
@@ -1105,8 +1105,9 @@ class Store:
     def _assert_lease_held(self) -> None:
         if self._superseded or (self._lock is not None and self._lock.lost):
             raise LeaseLostError(
-                "this process lost the single-writer lease (paused too long?); "
-                "another process may own the store now — refusing to write"
+                "this process no longer owns the store (another writer committed, used.lock was "
+                "removed or replaced, or this is a forked child) — refusing to write; close the "
+                "store and open it again"
             )
 
     def _validate_before_tid(

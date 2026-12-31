@@ -43,7 +43,7 @@ store.close()                                  # or: with dc.Store.open(...) as 
 
 `Store.open(path, *, durability="interval", lock_ttl=10.0, debug=False, strict_deletes=False, lazy_timeout=None, cache_index=True)` (async: `await dc.aopen(...)`, same keywords **except `strict_deletes`** — the eager dangling-ref check is sync-only — see [Concurrency primitives](#concurrency-primitives)):
 
-- The directory holds `data.sqlite` (records as msgpack blobs, riding SQLite's journal), `used.lock` (the **single-writer lease**: a second process opening the same store gets a loud `StoreLockedError` instead of silent corruption), and `index.cache` (below).
+- The directory holds `data.sqlite` (records as msgpack blobs, riding SQLite's journal), `used.lock` (the **single-writer lock**: a second process opening the same store gets a loud `StoreLockedError` that names the holder's pid and host, instead of silent corruption), and `index.cache` (below).
 - Secondary indexes are rebuildable derived data, built lazily on first use with a one-time O(extent) scan of that class's records (the same is true of the `incoming()` reverse index).
 - `cache_index=True` (**on by default**, [ADR-005](design/ADR-005-index-cache.md)) **persists the built indexes to a watermark-stamped sidecar and loads them at boot instead of rescanning** — so a warm reopen of a large store skips that O(extent) first-query rebuild (measured **~14× faster** on a 6.2M-row store; the sidecar is ~2.5× smaller than a naïve one because a `Unique` field is stored as a flat key→oid map, not per-key bitmaps).
   The cache is **never authoritative** (invariant 11): any watermark or index-marker mismatch, or a stale/corrupt/newer sidecar, silently rebuilds from the records (a checksum finds the corrupt one, and one at another watermark is deleted at open).
@@ -52,6 +52,9 @@ store.close()                                  # or: with dc.Store.open(...) as 
 - `durability` is a triad. `"commit"` fsyncs every commit (plus `F_FULLFSYNC` on macOS — honest, so a commit costs ~4 ms there); an acked commit survives even power loss. `"interval"` (default) group-commits: fsync happens at WAL checkpoints (with `F_FULLFSYNC` on macOS), so a **process** crash (kill -9) loses nothing, while an OS crash or power loss may lose the commits since the last checkpoint — but never corrupts the file. `"never"` skips fsync entirely: benchmarks and scratch stores only, an OS crash can corrupt it.
 - `close()` **discards uncommitted changes** — commit first.
   Closing releases the lock and the in-memory graph.
+  It empties `used.lock` and leaves the file in place; never delete it while a process has the store open.
+- `lock_ttl` only matters beside a process that still runs datacrystal up to 0.10.0, which marks its ownership with a timestamp: such a store opens once the timestamp is older than `2 * lock_ttl`.
+  Between current versions the operating system holds the lock and no time is involved.
 - `debug=True` arms the **fingerprint safety net**: every commit re-encodes the live CLEAN entities and, for any that changed without the dirty tracking noticing (e.g. an `object.__setattr__` bypass, or in-place mutation of a `bytearray`), emits an `UntrackedMutationWarning` **and commits the change anyway** — detection plus rescue.
   It costs O(live entities) per commit; use it in development and tests.
 - `strict_deletes=True` arms the **eager dangling-ref check** (#110, the ADR-003 dev-time bridge): a `commit()` that deletes an entity another record still references **raises** `DanglingRefError` at the offending delete, rather than letting the follow fail later — see [Deleting](#deleting).
@@ -473,12 +476,23 @@ Dirty tracking never arms for them, which also makes them the cheapest records t
 The contract ([ADR-001](design/ADR-001-concurrency-contract.md)) is **owner confinement**: a store and its live graph belong to the thread that opened the store.
 
 - Touching live entities or the store from another thread raises `WrongThreadError` — immediately and loudly, never corrupting.
-- One writing process per store, enforced by the lease lock.
+- One writing process per store, enforced by a lock that the operating system holds on `used.lock` for as long as the owner lives.
+  A store whose owner died, by `kill -9` or in a restarted container, opens again at once.
   Notably: `uvicorn --workers 4` means four processes — run datacrystal apps with **workers = 1** (how that scales anyway: [SCALING.md](design/SCALING.md)).
-- If the OS pauses your process long enough for the lease to expire and be taken over, its commits raise `LeaseLostError` and write nothing.
-  The commit itself checks: it is refused when another writer has committed since this store last did, even before the lease refresh (every third of `lock_ttl`, about 3.3 s by default) notices the takeover.
-  If the paused process commits first, the new writer is the one refused; either way only one of the two commits, and the refused store stays refused, also after `discard()`, until you close it and open it again.
+- A paused owner (`SIGSTOP`, `docker pause`, a suspended machine) **keeps the store**: every other open raises `StoreLockedError` until the owner resumes or is killed, however long that takes.
+  If a hung process must not block its successor, let your supervisor kill it.
+- **Fork:** the store belongs to the process that opened it.
+  In a child made with `os.fork()`, which includes `multiprocessing` with the `fork` method and `gunicorn --preload`, a commit to the inherited store raises `LeaseLostError`; open the store after the fork, in the one process that writes.
+  The child does not keep the store locked once its parent is gone.
+  Reading through the inherited store is not checked and not supported, because SQLite forbids using a connection across a fork.
+- Behind the lock, the commit itself checks too: it raises `LeaseLostError` and writes nothing when `used.lock` was removed or replaced under the open store, or when another writer has committed since this store last did.
+  Of two such writers only one commits, and the refused store stays refused, also after `discard()`, until you close it and open it again.
   Reads are not refused: a stale store can return a mix of its own live entities and the new writer's records.
+- The lock works between processes and containers that share a volume on **one machine**.
+  Put the store on a local file system: SQLite's WAL does not work over a network file system, and there the lock may not reach the other machine either, nor from a container in a Docker Desktop virtual machine to the host.
+- A rolling deploy from datacrystal up to 0.10.0 keeps the rule: whichever version opens second is refused.
+  If a current version was killed without closing and you then go back to an old one on another host or in a new container, the old one refuses the store until you delete `used.lock`; do that only when no process has the store open.
+- On Windows the lock uses `msvcrt.locking`; datacrystal is tested on Linux and macOS only.
 - Foreign threads **ship work to the owner** instead of touching the graph: `store.submit(fn)` returns a `concurrent.futures.Future`.
   The owner runs pending submissions whenever it next calls into the store, or explicitly via `store.run_pending()`; under `aopen()` the event loop is woken instead, no owner call needed.
   Submission results must be plain data — a live entity in the result (even nested in a list/dict, or behind a `Lazy`) fails the future with `EntityEscapeError`.
@@ -787,7 +801,7 @@ What datacrystal does **not** enforce here:
 
 ### Isolation — single-writer serialization, WAL snapshot reads
 
-Writes never interleave because there is exactly **one writer**: the store and its live graph are owner-confined (a foreign thread raises `WrongThreadError`, [ADR-001](design/ADR-001-concurrency-contract.md)) and a second *process* opening the directory is refused by the lease lock (`StoreLockedError`).
+Writes never interleave because there is exactly **one writer**: the store and its live graph are owner-confined (a foreign thread raises `WrongThreadError`, [ADR-001](design/ADR-001-concurrency-contract.md)) and a second *process* opening the directory is refused by the lock on `used.lock` (`StoreLockedError`).
 So all writes serialize through the owner — no write-write conflicts to resolve.
 
 Readers get **snapshot isolation** through SQLite WAL: each `store.snapshot()` (and each streamed `open_blob()`) reads from its own connection pinned to one commit watermark ([ADR-002](design/ADR-002-storage-read-views.md)), so a reader on another thread sees a stable, never-torn view while the owner keeps committing.
@@ -894,7 +908,7 @@ A warning class is for a caller's mistake and a record for an operational event,
 |---|---|---|---|---|
 | `index_cache_discarded` | `datacrystal._index_cache` | INFO | `reason` (`watermark_mismatch`), `cached_watermark`, `store_watermark` | `Store.open` finds an index cache stamped at another watermark than the store; the indexes rebuild on first use (ADR-005) |
 | `records_migrated` | `datacrystal._store` | INFO | `type_name`, `count` | `Store.migrate()` rewrote `count` records of `type_name`; once per type, none when nothing was stale |
-| `stale_lease_reclaimed` | `datacrystal._storage.lock` | WARNING | `reason` (`ttl_expired`, `holder_process_gone`, `unreadable`), `lease_ttl_seconds` | `Store.open` took over a lock file whose holder died or stopped refreshing |
+| `stale_lease_reclaimed` | `datacrystal._storage.lock` | WARNING | `reason` (`holder_process_gone`; `ttl_expired` for a holder on datacrystal up to 0.10.0) | `Store.open` took over a store whose last owner ended without closing it |
 | `fts_sidecar_rebuilt` | `datacrystal.fts` | INFO | `documents`, `watermark` | `FullTextIndex.bootstrap()` built the sidecar from a snapshot |
 | `follower_resynced` | `datacrystal._store` | INFO | `reason` (`requested`, `conflict`), `from_watermark`, `to_watermark` | a follower applied new deltas, because the caller asked `Store.sync()` or a `committing()` block lost a conflict |
 
@@ -928,8 +942,8 @@ Everything derives from `dc.DataCrystalError`:
 | Error | Meaning |
 |---|---|
 | `StoreClosedError` | operation on a closed store |
-| `StoreLockedError` | another live process holds the lease |
-| `LeaseLostError` | this process lost the lease (paused too long), or another writer committed since it opened the store; refusing to write until it is opened again |
+| `StoreLockedError` | the store is already open, in another live process (a paused one included) or in this one |
+| `LeaseLostError` | this process no longer owns the store: another writer committed since it opened the store, `used.lock` was removed or replaced, or it is a forked child; refusing to write until the store is opened again |
 | `WrongThreadError` | live entity/store touched from a foreign thread |
 | `EntityEscapeError` | a `submit()` result tried to carry a live entity across the owner boundary |
 | `FrozenEntityError` | mutation of an `@entity(frozen=True)` record |

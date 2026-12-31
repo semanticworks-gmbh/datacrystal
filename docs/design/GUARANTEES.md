@@ -95,14 +95,24 @@ Every in-place change of a list or dict held by an entity field, made through it
 
 ### INV-10 · One writer per store
 
-A second process cannot open the store, and of two processes that hold it open after a takeover only one can commit a TID: the other is refused before anything is written and stays refused.
+A second process cannot open the store while its owner lives, a paused owner included; a dead owner's store has exactly one next owner.
+Should two processes hold it open all the same, because the lock file was removed or does not work there, only one can commit a TID: the other is refused before anything is written and stays refused.
 
 - **Critical:** yes
-- **Enforced in:** `LeaseLock` and `Store._assert_lease_held` (the lease), `refuse_superseded_writer`, which both backends run inside their atomic apply (the durable commit itself), and `Store.discard` (does not adopt TIDs that another writer committed)
+- **Enforced in:** `LeaseLock` (a kernel lock on `used.lock`, closed in a forked child) and `Store._assert_lease_held` (the lock file is still the locked one), `refuse_superseded_writer`, which both backends run inside their atomic apply (the durable commit itself), and `Store.discard` (does not adopt TIDs that another writer committed)
 - **Check (test):** `test_second_open_fails_loudly_while_the_first_is_open`
-- **Check (test):** `test_lost_lease_is_detected`
-- **Check (test):** `test_commit_after_a_lost_lease_is_refused`
-- **Check (test):** `test_commit_behind_a_new_writer_is_refused_before_the_lease_notices`
+- **Check (test):** `test_exactly_one_of_eight_processes_takes_over_a_dead_writers_store`
+- **Check (test):** `test_store_of_a_killed_but_unreaped_writer_opens_at_once`
+- **Check (test):** `test_paused_writer_keeps_the_store_and_commits_after_it_resumes`
+- **Check (test):** `test_forked_child_cannot_commit_to_the_inherited_store`
+- **Check (test):** `test_store_stays_locked_after_a_forked_child_closed_it`
+- **Check (test):** `test_release_empties_the_lock_file_and_never_removes_it`
+- **Check (test):** `test_commit_after_the_lock_file_was_removed_is_refused`
+- **Check (test):** `test_commit_after_the_lock_file_was_replaced_is_refused`
+- **Check (test):** `test_lock_file_never_looks_expired_to_an_older_version`
+- **Check (test):** `test_fresh_heartbeat_of_an_older_version_is_refused`
+- **Check (test):** `test_lock_file_replaced_during_the_takeover_is_judged_again`
+- **Check (test):** `test_commit_behind_a_new_writer_is_refused_without_the_lock`
 - **Check (test):** `test_records_of_the_new_writer_survive_a_stale_commit`
 - **Check (test):** `test_async_commit_behind_a_new_writer_is_refused`
 - **Check (test):** `test_taker_is_refused_when_the_stale_writer_commits_first`
@@ -111,15 +121,17 @@ A second process cannot open the store, and of two processes that hold it open a
 - **Check (test):** `test_refusal_is_final_even_if_the_store_would_accept_the_retry`
 - **Check (test):** `test_discard_does_not_make_a_refused_writer_a_writer_again`
 - **Check (test):** `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer`
-- **Removal check:** 2026-12-30, `Store._assert_lease_held` made a no-op; before `test_commit_after_a_lost_lease_is_refused` existed the whole suite still passed, now that test fails
-- **Removal check:** 2026-12-30, the TID comparison in `refuse_superseded_writer` removed; the checks below `test_commit_after_a_lost_lease_is_refused` failed on both backends, except the two that cover `Store._superseded` alone (next two lines)
-- **Removal check:** 2026-12-30, a refused write no longer sets `Store._superseded`; `test_refusal_is_final_even_if_the_store_would_accept_the_retry` failed
-- **Removal check:** 2026-12-30, `Store.discard` no longer sets `Store._superseded`; `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer` failed on both backends
-- **Removal check:** 2026-12-30, a writer paused by SIGSTOP and resumed after the takeover, 12 trials without the comparison and 36 with it; 11 of the 12 resumed writers reused the new writer's TID, then none of the 36
-- **Limit:** the lease notices its loss at the next refresh, every third of `lock_ttl` (about 3.3 s by default); until then a stale writer that commits before the new one does wins, and the new writer is refused although it holds the lease, so it must open the store again
+- **Removal check:** 2026-12-31, in turn: the kernel lock not taken, the lock file no longer compared with its path, the fork hook removed, an older version's timestamp ignored, this version's timestamp set to now, the file unlinked on release, `Store._assert_lease_held` made a no-op; at least one check failed each time
+- **Removal check:** 2026-12-31, the TID comparison in `refuse_superseded_writer` removed; the checks from `test_commit_behind_a_new_writer_is_refused_without_the_lock` on failed on both backends, except the two that cover `Store._superseded` alone (next two lines)
+- **Removal check:** 2026-12-31, a refused write no longer sets `Store._superseded`; `test_refusal_is_final_even_if_the_store_would_accept_the_retry` failed
+- **Removal check:** 2026-12-31, `Store.discard` no longer sets `Store._superseded`; `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer` failed on both backends
+- **Limit:** the lock holds between processes under one kernel; a network file system, or a directory shared between a host and a virtual machine, may not carry it to the other side, and there only the TID comparison is left
+- **Limit:** a process on datacrystal up to 0.10.0 takes no kernel lock; if one opens a dead writer's store in the same instant as a current version, both can get in, and only the TID comparison and the comparison of the lock file decide who commits
+- **Limit:** a process forked in C code, without `os.fork`, does not run the hook: it keeps the store locked for as long as it lives and does not `exec`
+- **Limit:** on Windows the lock is `msvcrt.locking`, which no test has run
 - **Limit:** the comparison sees TIDs, not writers: a stale writer whose own sequence is ahead (see the limit of INV-5) passes once the new writer has committed exactly up to it
-- **Limit:** only commits are refused; a stale writer can still read, and until it is opened again its reads can mix its own live entities and indexes with the new writer's records
-- **Limit:** the memory backend takes no lease, only the TID comparison protects it
+- **Limit:** only commits are refused; a stale writer or a forked child can still read, and its reads can mix its own live entities and indexes with the new writer's records
+- **Limit:** the memory backend takes no lock, only the TID comparison protects it
 - **Limit:** a sidecar outside the store (delta log, FTS, Parquet mirror) is not covered; it relies on the watermark it keeps itself
 
 ### ADR8-R8 · No floor above the setter's authority
