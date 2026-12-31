@@ -24,7 +24,8 @@ from datacrystal._records import crc, decode_scalar_tree, encode_scalar_tree
 # handling, which lossily encoded a naive datetime as a bare str. A pre-#106
 # sidecar (format 1) is silently ignored and the index rebuilds — never
 # authoritative (invariant 11), so a format bump is just a one-time rebuild.
-_CACHE_FORMAT = 2
+# Format 3 records the defaults filled into old records, which format 2 could not check.
+_CACHE_FORMAT = 3
 
 _CRC_BYTES = 4  # big-endian, in front of the document; a sidecar without it fails the check
 

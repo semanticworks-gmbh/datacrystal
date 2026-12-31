@@ -38,6 +38,9 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- A changed default, or `default_factory`, of an indexed field that old records lack is noticed at the next open.
+  Before, `index.cache` kept answering with the default of the earlier code: a query found objects under a value no loaded object had.
+  A factory that gives another value on each call, such as `datetime.now`, makes its class rebuild at every open.
 - An in-place change of a list or dict is no longer lost when its argument commits the store half way: `extend`, `+=`, a slice assignment, `update` and `|=` with an iterable that commits, and `sort` with a key that commits.
   The same holds for a single value, set in a container or assigned to a field, that is a list whose iteration commits.
   Before, the rest of the change stayed in memory only, and the `sort` left an empty list in the store.

@@ -25,7 +25,7 @@ from datacrystal._errors import (
     UniqueViolationError,
 )
 from datacrystal._permissions import PERM_LEGACY_FILLS, VIEWER, WORLD, is_root
-from datacrystal._records import RefToken, decode_payload
+from datacrystal._records import RefToken, decode_payload, encode_scalar_tree
 from datacrystal._storage.protocol import StorageBackend, StoredRecord
 
 if TYPE_CHECKING:
@@ -140,6 +140,7 @@ class ClassIndexes:
         "_unique_fields",
         "eq",
         "extent",
+        "fills",
         "list_fields",
         "sorted_fields",
         "sorted_keys",
@@ -170,6 +171,9 @@ class ClassIndexes:
         # first write (#12 Design A): a read-only reopen never pays it. A from-
         # records build maintains the map incrementally, so this stays False.
         self._needs_lv_rebuild = False
+        # The defaults the postings hold for records without the field; dump() keeps them so
+        # that load() notices a default the code has replaced since.
+        self.fills: dict[str, Any] = {}
 
     def begin_bulk(self) -> None:
         """Enter bulk-build mode: ``insert()`` defers each sorted field's insort
@@ -344,12 +348,15 @@ class ClassIndexes:
             "unique": [[f, list(holders.items())] for f, holders in self.unique.items()],
             "list_fields": sorted(self.list_fields),
             "sorted_fields": sorted(self.sorted_fields),
+            "fills": _fingerprint_of_fills(self.fills),
         }
 
     @classmethod
-    def load(cls, blob: dict[str, Any], ti: TypeInfo) -> ClassIndexes | None:
+    def load(cls, blob: dict[str, Any], ti: TypeInfo,
+             lineage: list[tuple[int, list[str]]]) -> ClassIndexes | None:
         """Rebuild from a cached ``dump()`` — but ONLY if the cached index
-        surface still matches the live class's markers (else ``None`` → the
+        surface still matches the live class's markers and the defaults it
+        fills into old records (else ``None`` → the
         caller rebuilds from records; the cache is never authoritative). The
         sorted runs reconstruct from the postings here; the ``_last_values``
         un-index memory is deferred to the first write (a read-only reopen never
@@ -366,7 +373,12 @@ class ClassIndexes:
                 or sorted(list_fields) != sorted(s.name for s in ti.specs if s.multivalued)
                 or sorted(sorted_fields) != sorted(s.name for s in ti.specs if s.sorted)):
             return None  # the code's index markers changed → rebuild
+        fills = _lineage_fills(ti, lineage)
+        fingerprint = _fingerprint_of_fills(fills)
+        if fingerprint is None or fingerprint != blob["fills"]:
+            return None  # the code's defaults changed → rebuild
         ci = cls(eq_names, unique, list_fields, sorted_fields)
+        ci.fills = fills
         ci.extent = BitMap64.deserialize(blob["extent"])
         for field, posts in blob["eq"]:
             col = ci.eq[field]
@@ -437,6 +449,27 @@ def _schema_evolution_fill(
     return fill, colliding
 
 
+def _lineage_fills(ti: TypeInfo, lineage: list[tuple[int, list[str]]]) -> dict[str, Any]:
+    """Return every default the code would fill now into records of the lineage's old shapes."""
+    maintained = _maintained_fields(ti)
+    fills: dict[str, Any] = {}
+    for _cid, persisted in lineage:
+        fills.update(_schema_evolution_fill(ti, persisted, maintained, frozenset())[0])
+    return fills
+
+
+def _fingerprint_of_fills(fills: dict[str, Any]) -> bytes | None:
+    """Return the encoded fills, or ``None`` (never trust the cache) if one cannot be stored.
+
+    Comparing values, not code, also covers a ``default_factory``; one that gives another value
+    at each call, such as ``datetime.now``, therefore rebuilds at each open.
+    """
+    try:
+        return encode_scalar_tree(sorted(fills.items()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def build_class_indexes(
     ti: TypeInfo,
     lineage: list[tuple[int, list[str]]],
@@ -463,6 +496,7 @@ def build_class_indexes(
             continue
         position = {n: persisted.index(n) for n in maintained if n in persisted}
         fill, colliding = _schema_evolution_fill(ti, persisted, maintained, unique)
+        ci.fills.update(fill)
         for rec in scan_type(cid):
             if colliding is not None:
                 raise SchemaMismatchError(
@@ -535,13 +569,14 @@ class IndexManager:
     def ensure(self, ti: TypeInfo) -> ClassIndexes:
         ci = self._by_cls.get(ti.cls)
         if ci is None:
+            lineage = self._lineage_for(ti)
             if self._cache_blobs is not None:
                 blob = self._cache_blobs.get(ti.typename)
                 if blob is not None:
-                    ci = ClassIndexes.load(blob, ti)  # None if the markers changed
+                    # None if the markers or the filled defaults changed
+                    ci = ClassIndexes.load(blob, ti, lineage)
             if ci is None:
-                ci = build_class_indexes(ti, self._lineage_for(ti),
-                                         self._backend.scan_type)
+                ci = build_class_indexes(ti, lineage, self._backend.scan_type)
             self._by_cls[ti.cls] = ci
         return ci
 
