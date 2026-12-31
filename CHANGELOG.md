@@ -55,6 +55,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
   Before, every read surface returned none of them, because the unique map leaves `None` out.
 - A float NaN in an indexed field no longer spoils its answers: a range on a `SortedIndex` leaves it out, `== NaN` matches nothing, and `order_by` puts it last with the NULLs.
   Before, one NaN misplaced the sorted run, so a range could return wrong entities.
+- A condition on a reference gives one answer on every read surface.
+  Before, `query()` and `query_iter()` compared a `dc.Lazy` handle by object identity, so `F.locality == mine` found nothing where `count()`, `pluck()` and a snapshot found the match, and `!=` found everything; a list of references did not match in `count()` and `pluck()` either.
+  A `dc.Ref`, as `pluck()` returns it, a snapshot view and a `dc.Redacted` twin now name their record in a condition too, and `store.incoming()` takes a twin.
+- A tuple in a condition equals the list it is stored as, live and in a snapshot alike.
+- An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).

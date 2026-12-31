@@ -29,11 +29,7 @@ from pyroaring import BitMap64
 
 from datacrystal._actors import Actor, Principal
 from datacrystal._conditions import (
-    And,
     Condition,
-    Not,
-    Or,
-    Pred,
     apply_window,
     is_unordered,
     order_by_values,
@@ -121,6 +117,8 @@ from datacrystal._snapshot import (
     Snapshot,
     UnseenTypeLedger,
     _SnapshotCore,  # the per-watermark core ctor
+    reference_oid,
+    stored_condition,
 )
 from datacrystal._state import STATE_CLEAN, STATE_DELETED, STATE_DIRTY, STATE_NEW
 from datacrystal._storage.protocol import (
@@ -1972,15 +1970,17 @@ class Store:
                 window = self._ordered_window(ti, ci, candidate, field, descending,
                                               limit, offset)
                 return self._get_many_unchecked(window)
+            live_cond = stored_condition(residual)
             objs = [o for o in self._get_many_unchecked(list(candidate))
-                    if residual.evaluate(o)]
+                    if live_cond.evaluate(o)]
             return apply_window(_order_by_attr(objs, field, descending), limit, offset)
         if residual is None:
             # #51: take the window LAZILY — a small limit over a huge extent
             # stops after offset+limit instead of listing every candidate OID.
             return self._get_many_unchecked(window_iter(candidate, limit, offset))
         oids = list(candidate)  # a residual must consider every candidate, then window
-        objs = [o for o in self._get_many_unchecked(oids) if residual.evaluate(o)]
+        live_cond = stored_condition(residual)
+        objs = [o for o in self._get_many_unchecked(oids) if live_cond.evaluate(o)]
         return apply_window(objs, limit, offset)
 
     def _candidates(self, ti: TypeInfo, ci: ClassIndexes, cond: Condition | None,
@@ -2024,7 +2024,7 @@ class Store:
             raise NotAnEntityError(
                 f"incoming() takes an @entity instance, got {type(entity).__name__}"
             )
-        oid = oid_of(entity)
+        oid = reference_oid(entity)  # a redacted twin names its record too
         if oid is None:
             return []  # never stored → nothing can reference it yet
         referrers = self._index.ensure_reverse().get(oid)
@@ -2193,10 +2193,10 @@ class Store:
         if residual is None:
             return len(candidate)
         oids = list(candidate)
-        raw_cond = _raw_condition(residual)
+        row_cond = stored_condition(residual)
         matches = 0
         for _oid, row in self._iter_raw(ti, oids):
-            if raw_cond.evaluate(_RawView(row)):
+            if row_cond.evaluate(_RawView(row)):
                 matches += 1
         return matches
 
@@ -2222,7 +2222,7 @@ class Store:
             return []
         ci = self._index.ensure(ti)
         candidate, residual = self._candidates(ti, ci, cond, self.principal)
-        raw_cond = _raw_condition(residual) if residual is not None else None
+        row_cond = stored_condition(residual) if residual is not None else None
         project = _projector(fields)
         if order_by is not None:
             ofield, descending = parse_order_by(order_by, ti)
@@ -2235,7 +2235,7 @@ class Store:
             # honest O(matches): decode every candidate, filter, order by the
             # sort field's decoded value, then window + project.
             rows = _order_rows(
-                list(self._matching_rows(ti, list(candidate), raw_cond)), ofield, descending
+                list(self._matching_rows(ti, list(candidate), row_cond)), ofield, descending
             )
             return [project(row) for _oid, row in apply_window(rows, limit, offset)]
 
@@ -2243,14 +2243,14 @@ class Store:
         # #51: no residual → take the window lazily (O(offset+limit)); a residual
         # must decode every candidate before the window can be applied.
         oids = window_iter(candidate, limit, offset) if windowed_early else list(candidate)
-        out = [project(row) for _oid, row in self._matching_rows(ti, oids, raw_cond)]
+        out = [project(row) for _oid, row in self._matching_rows(ti, oids, row_cond)]
         return out if windowed_early else apply_window(out, limit, offset)
 
     def _matching_rows(self, ti: TypeInfo, oids: list[int],
-                       raw_cond: Condition | None) -> Iterator[tuple[int, dict[str, Any]]]:
+                       row_cond: Condition | None) -> Iterator[tuple[int, dict[str, Any]]]:
         """Yield the decoded rows of ``oids`` that satisfy the raw residual, if there is one."""
         for oid, row in self._iter_raw(ti, oids):
-            if raw_cond is None or raw_cond.evaluate(_RawView(row)):
+            if row_cond is None or row_cond.evaluate(_RawView(row)):
                 yield oid, row
 
     def query_iter(self, target: type | Condition) -> Iterator[Any]:
@@ -2274,6 +2274,7 @@ class Store:
             return
         ci = self._index.ensure(ti)
         candidate, residual = self._candidates(ti, ci, cond, principal)
+        live_cond = stored_condition(residual) if residual is not None else None
         oids = list(candidate)
         for start in range(0, len(oids), _RAW_CHUNK):
             self._guard()  # ADR-001: re-assert before hydrating each new chunk
@@ -2282,8 +2283,8 @@ class Store:
             # ambient one if acting_as() has exited. Reassigning `chunk` each round lets the
             # previous chunk be collected (the O(chunk) bound).
             chunk = self._get_many_unchecked(oids[start:start + _RAW_CHUNK])
-            if residual is not None:
-                chunk = [o for o in chunk if residual.evaluate(o)]
+            if live_cond is not None:
+                chunk = [o for o in chunk if live_cond.evaluate(o)]
             for obj in chunk:
                 self._guard()  # ADR-001: re-assert on EVERY __next__
                 yield obj
@@ -3072,30 +3073,9 @@ def _equivalent(cur: object, new: object) -> bool:
     return False
 
 
-def _raw_value(value: object) -> object:
-    """Map entity/Lazy predicate values onto the decoded representation
-    (RefTokens compare by OID), so residuals evaluate without hydration.
-    """
-    if is_entity(value):
-        oid = oid_of(value)
-        if oid is None:
-            raise QueryError(
-                "cannot match an entity that was never stored — it has no OID"
-            )
-        return RefToken(oid)
-    if isinstance(value, Lazy):
-        target = cast("Lazy[Any]", value)._peek_unchecked()  # OID only, loaded handle knows best
-        if target is not None:
-            return _raw_value(target)
-        if value.oid is None:
-            raise QueryError("cannot match an unloaded Lazy without an OID")
-        return RefToken(value.oid)
-    return value
-
-
 def _order_by_attr(objs: list[Any], field: str, descending: bool) -> list[Any]:
     """Hydrated entities ordered by a field for the residual order_by path (#25):
-    NULLs last, stable ascending-OID tiebreak (``objs`` arrive ascending-OID from
+    NULLs and NaN last, stable ascending-OID tiebreak (``objs`` arrive ascending-OID from
     ``get_many``, and a stable sort preserves that within equal values).
     """
     present = [o for o in objs if not is_unordered(getattr(o, field))]
@@ -3108,28 +3088,13 @@ def _order_rows(rows: list[tuple[int, dict[str, Any]]], field: str,
                 descending: bool) -> list[tuple[int, dict[str, Any]]]:
     """Return decoded ``(oid, row)`` pairs ordered by ``row[field]`` for pluck order_by (#25).
 
-    NULLs last, stable ascending-OID tiebreak (``rows`` arrive ascending-OID from the candidate
-    scan).
+    NULLs and NaN last, stable ascending-OID tiebreak (``rows`` arrive ascending-OID from the
+    candidate scan).
     """
     present = [r for r in rows if not is_unordered(r[1][field])]
     absent = [r for r in rows if is_unordered(r[1][field])]
     present.sort(key=lambda r: r[1][field], reverse=descending)
     return present + absent
-
-
-def _raw_condition(cond: Condition) -> Condition:
-    if isinstance(cond, Pred):
-        if cond.op == "in":
-            return Pred(cond.cls, cond.field, "in",
-                        tuple(_raw_value(v) for v in cond.value))
-        return Pred(cond.cls, cond.field, cond.op, _raw_value(cond.value))
-    if isinstance(cond, And):
-        return And(tuple(_raw_condition(p) for p in cond.parts))
-    if isinstance(cond, Or):
-        return Or(tuple(_raw_condition(p) for p in cond.parts))
-    if isinstance(cond, Not):
-        return Not(_raw_condition(cond.part))
-    return cond
 
 
 def _publish(value: object) -> object:

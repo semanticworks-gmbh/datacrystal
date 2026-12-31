@@ -9,9 +9,11 @@ that view (invariant 11), never shared with the owner's; ``index_bitmaps`` expos
 
 from __future__ import annotations
 
+import datetime as _dt
 import threading
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
+from decimal import Decimal
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO, Self, cast
 
@@ -50,10 +52,10 @@ from datacrystal._indexes import (
     readable_bitmap,
     windowed_index_order,
 )
-from datacrystal._lazy import Lazy
+from datacrystal._lazy import BlobHandle, Lazy
 from datacrystal._permissions import PERM_LEGACY_FILLS, can_read_row, is_root
 from datacrystal._records import BlobToken, RefToken, decode_payload
-from datacrystal._redacted import Redacted
+from datacrystal._redacted import Redacted, twin_oid
 from datacrystal._storage.protocol import StorageReadView
 
 if TYPE_CHECKING:
@@ -206,62 +208,88 @@ def _freeze(value: object) -> object:
     return value
 
 
-def _view_value(value: object) -> object:
-    """Map a predicate value onto the snapshot representation: entities and
-    Lazy handles become :class:`Ref` tokens, lists the tuples ``_freeze``
-    makes of them — so conditions written against live objects evaluate
-    against frozen views (the snapshot twin of the store's raw-read
-    transform).
+def reference_oid(value: object) -> int | None:
+    """Return the OID ``value`` refers to, or None if it is no reference or was never stored.
+
+    References come as live entities, redacted twins, ``Lazy`` handles, snapshot views, public
+    ``Ref`` tokens and decoded ``RefToken``s.
     """
+    if isinstance(value, (Ref, RefToken, EntityView)):
+        return value.oid
+    if isinstance(value, Redacted):
+        return twin_oid(value)
     if is_entity(value):
-        oid = oid_of(value)
-        if oid is None:
-            raise QueryError(
-                "cannot match an entity that was never stored — it has no OID"
-            )
-        return Ref(oid)
+        return oid_of(value)
     if isinstance(value, Lazy):
         handle = cast("Lazy[Any]", value)
-        target = handle._peek_unchecked()  # OID only (predicate→Ref)
-        if target is not None:
-            return _view_value(target)
-        if handle.oid is None:
-            raise QueryError("cannot match an unloaded Lazy without an OID")
-        return Ref(handle.oid)
-    if isinstance(value, list):
-        return tuple(_view_value(item) for item in cast("list[object]", value))
-    if isinstance(value, dict):
-        return {
-            k: _view_value(v) for k, v in cast("dict[Any, object]", value).items()
-        }
+        target = handle._peek_unchecked()  # OID only, a loaded handle knows best
+        return handle.oid if target is None else reference_oid(target)
+    return None
+
+
+def stored_form(value: object) -> object:
+    """Map a value onto the form its record holds, the one form in which surfaces can compare.
+
+    A live entity, a snapshot view and a decoded record hold the same reference as a handle, a
+    ``Ref`` and a ``RefToken``, and a tuple is stored as a list.
+    A reference without an OID stays what it is, so it equals only itself.
+    """
+    oid = reference_oid(value)
+    if oid is not None:
+        return RefToken(oid)
+    if isinstance(value, BlobHandle):
+        return BlobToken(value.blob_oid, value.size, value.hash)
+    if isinstance(value, (list, tuple)):
+        return [stored_form(item) for item in cast("Iterable[object]", value)]
+    if isinstance(value, Mapping):
+        return {k: stored_form(v) for k, v in cast("Mapping[Any, object]", value).items()}
     return value
+
+
+class _StoredPred(Pred):
+    """A predicate whose literal is in stored form and compares with the stored form of a field."""
+
+    __slots__ = ()
+
+    def evaluate(self, obj: object) -> bool:
+        return self.matches(stored_form(getattr(obj, self.field)))
+
+
+# A literal of one of these types equals the same field values on every surface.
+_SCALAR_LITERALS = (str, int, float, bytes, bytearray, Decimal, _dt.date, _dt.time, type(None))
+
+
+def stored_condition(cond: Condition) -> Condition:
+    """Rewrite a residual so it gives one answer over live entities, views and decoded rows.
+
+    A predicate on scalars is kept as it is, so the common residual pays nothing per row.
+    """
+    if isinstance(cond, Pred):
+        literals = cond.value if cond.op == "in" else (cond.value,)
+        if all(isinstance(literal, _SCALAR_LITERALS) for literal in literals):
+            return cond
+        stored = tuple(stored_form(literal) for literal in literals)
+        return _StoredPred(cond.cls, cond.field, cond.op, stored if cond.op == "in" else stored[0])
+    if isinstance(cond, And):
+        return And(tuple(stored_condition(p) for p in cond.parts))
+    if isinstance(cond, Or):
+        return Or(tuple(stored_condition(p) for p in cond.parts))
+    if isinstance(cond, Not):
+        return Not(stored_condition(cond.part))
+    return cond
 
 
 def _order_views(views: list[EntityView], field: str,
                  descending: bool) -> list[EntityView]:
     """Order views by ``field`` for the un-indexed or residual order_by path (#25).
 
-    NULLs go last; ``views`` arrive ascending-OID, which the stable sort keeps as the tiebreak.
+    NULLs and NaN go last; ``views`` arrive ascending-OID, which the stable sort keeps as the
+    tiebreak.
     """
     present = [v for v in views if not is_unordered(getattr(v, field))]
     absent = [v for v in views if is_unordered(getattr(v, field))]
     present.sort(key=lambda v: getattr(v, field), reverse=descending)
     return present + absent
-
-
-def _view_condition(cond: Condition) -> Condition:
-    if isinstance(cond, Pred):
-        if cond.op == "in":
-            return Pred(cond.cls, cond.field, "in",
-                        tuple(_view_value(v) for v in cond.value))
-        return Pred(cond.cls, cond.field, cond.op, _view_value(cond.value))
-    if isinstance(cond, And):
-        return And(tuple(_view_condition(p) for p in cond.parts))
-    if isinstance(cond, Or):
-        return Or(tuple(_view_condition(p) for p in cond.parts))
-    if isinstance(cond, Not):
-        return Not(_view_condition(cond.part))
-    return cond
 
 
 class SnapshotIndexes:
@@ -798,7 +826,7 @@ class Snapshot:
             if residual is None:
                 return len(candidate)
             oids = list(candidate)
-            view_cond = _view_condition(residual)
+            view_cond = stored_condition(residual)
             return sum(
                 1 for view in core.views_for(oids) if view_cond.evaluate(view)
             )
@@ -847,12 +875,12 @@ class Snapshot:
         if order is not None:
             ofield, descending = order
             if residual is not None:
-                view_cond = _view_condition(residual)
+                view_cond = stored_condition(residual)
                 views = [view for view in views if view_cond.evaluate(view)]
             return apply_window(_order_views(views, ofield, descending), limit, offset)
         if residual is None:
             return views
-        view_cond = _view_condition(residual)
+        view_cond = stored_condition(residual)
         matched = [view for view in views if view_cond.evaluate(view)]
         return apply_window(matched, limit, offset)
 

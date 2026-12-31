@@ -129,6 +129,92 @@ def test_none_in_a_unique_field_is_answered_from_the_index(tray: dc.Store) -> No
     assert plan.candidates == 2
 
 
+# -- references --------------------------------------------------------------------
+
+
+def test_lazy_field_equals_the_entity_it_points_to(tray: dc.Store, find: Find) -> None:
+    """Given sample 1 with a Lazy reference to Tsumeb
+    When the samples whose mine is the entity Tsumeb are read
+    Then sample 1 is found
+    """
+    assert find(tray, S.mine == _tsumeb(tray)) == [1]
+
+
+def test_lazy_field_equals_another_handle_to_its_target(tray: dc.Store, find: Find) -> None:
+    """Given sample 1 with a Lazy reference to Tsumeb
+    When the samples whose mine is a new handle to Tsumeb are read
+    Then sample 1 is found
+    """
+    assert find(tray, S.mine == dc.Lazy.of(_tsumeb(tray))) == [1]
+
+
+def test_lazy_field_equals_the_ref_that_pluck_returned(tray: dc.Store, find: Find) -> None:
+    """Given the Ref of Tsumeb as pluck returns it for sample 1
+    When the samples whose mine is that Ref are read
+    Then sample 1 is found
+    """
+    (ref,) = tray.pluck(S.number == 1, "mine")
+
+    assert find(tray, S.mine == ref) == [1]
+
+
+def test_lazy_field_differs_from_every_other_entity(tray: dc.Store, find: Find) -> None:
+    """Given samples 2 and 3 that do not point to Tsumeb
+    When the samples whose mine is not Tsumeb are read
+    Then they are 2 and 3
+    """
+    assert find(tray, S.mine != _tsumeb(tray)) == [2, 3]
+
+
+def test_in_finds_a_lazy_field_among_entities(tray: dc.Store, find: Find) -> None:
+    """Given sample 1 from Tsumeb and sample 3 without a mine
+    When the samples whose mine is Tsumeb or None are read
+    Then they are 1 and 3
+    """
+    assert find(tray, S.mine.in_([_tsumeb(tray), None])) == [1, 3]
+
+
+def test_list_of_references_equals_a_list_of_entities(tray: dc.Store, find: Find) -> None:
+    """Given sample 1 that visited Tsumeb only
+    When the samples whose visited mines are the list of the entity Tsumeb are read
+    Then sample 1 is found
+    """
+    assert find(tray, S.visited == [_tsumeb(tray)]) == [1]
+
+
+def test_entity_that_was_never_stored_matches_nothing(tray: dc.Store, find: Find) -> None:
+    """Given a mine that was never stored
+    When the samples of that mine are read
+    Then there are none
+    """
+    assert find(tray, S.mine == Mine(name="Tsumeb")) == []
+
+
+def test_buffered_reference_to_a_new_entity_does_not_stop_a_query(tray: dc.Store) -> None:
+    """Given sample 1 moved to a mine that is not stored yet
+    When the samples of Tsumeb are queried before the commit
+    Then the query sees the buffered edit and finds none
+    """
+    (sample,) = tray.query(S.number == 1)
+    sample.mine = dc.Lazy.of(Mine(name="Laurion"))
+
+    assert tray.query(S.mine == _tsumeb(tray)) == []
+
+
+# -- tuples ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", [(3, 4), [3, 4]])
+def test_tuple_and_list_are_the_same_stored_value(
+    tray: dc.Store, find: Find, size: object
+) -> None:
+    """Given sample 1 saved with the size (3, 4), which a record holds as a list
+    When the samples of that size are read, given as a tuple or as a list
+    Then sample 1 is found
+    """
+    assert find(tray, S.size == size) == [1]
+
+
 # -- NaN ---------------------------------------------------------------------------
 
 

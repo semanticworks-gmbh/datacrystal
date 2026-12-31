@@ -92,3 +92,8 @@ def make_twin(ti: TypeInfo, oid: int) -> Redacted:
     twin = cast("Redacted", object.__new__(twin_class(ti)))
     object.__setattr__(twin, "_dc_twin_oid", oid)
     return twin
+
+
+def twin_oid(twin: Redacted) -> int:
+    """Return the OID a redacted twin stands for: identity stays readable, data does not (R14)."""
+    return object.__getattribute__(twin, "_dc_twin_oid")
