@@ -69,7 +69,8 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
 - Two processes that find the store of a dead writer at the same instant can no longer both open it.
 - A store opens again at once after its writer was killed, also while the dead process is not reaped yet and after a container restart with the same hostname and pid, which waited up to 20 s before.
-- A child made with `os.fork()` can no longer commit to the store it inherited, where the commit hung or could write beside its parent; it raises `LeaseLostError`, and closing the inherited store leaves the parent's ownership alone.
+- A child made with `os.fork()` can no longer commit to the store it inherited, where the commit hung or could write beside its parent; the inherited store now counts as closed there, reads included, and raises `StoreClosedError`.
+  Before, a child that outlived its parent could also remove SQLite's WAL under the next owner by reading, closing or exiting, and commits that owner had acknowledged were lost.
 - A store opened by a relative path keeps working after the process changes its directory; before, `snapshot()` and sometimes `close()` failed.
 - Of two processes that hold one store open, for example after a pause of the first on 0.10.0, the late one can no longer overwrite the records of the other.
   Before, its commit reused the other writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.

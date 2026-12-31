@@ -99,13 +99,14 @@ A second process cannot open the store while its owner lives, a paused owner inc
 Should two processes hold it open all the same, because the lock file was removed or does not work there, only one can commit a TID: the other is refused before anything is written and stays refused.
 
 - **Critical:** yes
-- **Enforced in:** `LeaseLock` (a kernel lock on `used.lock`, closed in a forked child) and `Store._assert_lease_held` (the lock file is still the locked one), `refuse_superseded_writer`, which both backends run inside their atomic apply (the durable commit itself), and `Store.discard` (does not adopt TIDs that another writer committed)
+- **Enforced in:** `LeaseLock` (a kernel lock on `used.lock`, closed in a forked child), `Store._leave_to_the_parent` and `_Connection` in `_storage/sqlite.py` (a forked child leaves SQLite alone) and `Store._assert_lease_held` (the lock file is still the locked one), `refuse_superseded_writer`, which both backends run inside their atomic apply (the durable commit itself), and `Store.discard` (does not adopt TIDs that another writer committed)
 - **Check (test):** `test_second_open_fails_loudly_while_the_first_is_open`
 - **Check (test):** `test_exactly_one_of_eight_processes_takes_over_a_dead_writers_store`
 - **Check (test):** `test_store_of_a_killed_but_unreaped_writer_opens_at_once`
 - **Check (test):** `test_paused_writer_keeps_the_store_and_commits_after_it_resumes`
 - **Check (test):** `test_forked_child_cannot_commit_to_the_inherited_store`
 - **Check (test):** `test_store_stays_locked_after_a_forked_child_closed_it`
+- **Check (test):** `test_orphaned_child_leaves_the_store_of_its_dead_parent_untouched`
 - **Check (test):** `test_release_empties_the_lock_file_and_never_removes_it`
 - **Check (test):** `test_commit_after_the_lock_file_was_removed_is_refused`
 - **Check (test):** `test_commit_after_the_lock_file_was_replaced_is_refused`
@@ -121,16 +122,17 @@ Should two processes hold it open all the same, because the lock file was remove
 - **Check (test):** `test_refusal_is_final_even_if_the_store_would_accept_the_retry`
 - **Check (test):** `test_discard_does_not_make_a_refused_writer_a_writer_again`
 - **Check (test):** `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer`
-- **Removal check:** 2026-12-31, in turn: the kernel lock not taken, the lock file no longer compared with its path, the fork hook removed, an older version's timestamp ignored, this version's timestamp set to now, the file unlinked on release, `Store._assert_lease_held` made a no-op; at least one check failed each time
+- **Removal check:** 2026-12-31, in turn: the kernel lock not taken, the lock file no longer compared with its path, the fork hook removed, the inherited store not marked closed, the connections left to checkpoint on close, an older version's timestamp ignored, this version's timestamp set to now, the file unlinked on release, `Store._assert_lease_held` made a no-op; at least one check failed each time
 - **Removal check:** 2026-12-31, the TID comparison in `refuse_superseded_writer` removed; the checks from `test_commit_behind_a_new_writer_is_refused_without_the_lock` on failed on both backends, except the two that cover `Store._superseded` alone (next two lines)
 - **Removal check:** 2026-12-31, a refused write no longer sets `Store._superseded`; `test_refusal_is_final_even_if_the_store_would_accept_the_retry` failed
 - **Removal check:** 2026-12-31, `Store.discard` no longer sets `Store._superseded`; `test_discard_before_the_first_refusal_does_not_adopt_the_tids_of_the_new_writer` failed on both backends
 - **Limit:** the lock holds between processes under one kernel; a network file system, or a directory shared between a host and a virtual machine, may not carry it to the other side, and there only the TID comparison is left
 - **Limit:** a process on datacrystal up to 0.10.0 takes no kernel lock; if one opens a dead writer's store in the same instant as a current version, both can get in, and only the TID comparison and the comparison of the lock file decide who commits
-- **Limit:** a process forked in C code, without `os.fork`, does not run the hook: it keeps the store locked for as long as it lives and does not `exec`
+- **Limit:** a process forked in C code, without `os.fork`, does not run the hook: until it ends or calls `exec`, it keeps the store of a killed owner locked, and it must not use the store
+- **Limit:** a process forked in the instant in which another thread opens a store can keep that store locked after its parent was killed, for as long as it lives
 - **Limit:** on Windows the lock is `msvcrt.locking`, which no test has run
 - **Limit:** the comparison sees TIDs, not writers: a stale writer whose own sequence is ahead (see the limit of INV-5) passes once the new writer has committed exactly up to it
-- **Limit:** only commits are refused; a stale writer or a forked child can still read, and its reads can mix its own live entities and indexes with the new writer's records
+- **Limit:** only commits are refused; a stale writer can still read, and its reads can mix its own live entities and indexes with the new writer's records
 - **Limit:** the memory backend takes no lock, only the TID comparison protects it
 - **Limit:** a sidecar outside the store (delta log, FTS, Parquet mirror) is not covered; it relies on the watermark it keeps itself
 

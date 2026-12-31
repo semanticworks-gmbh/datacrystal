@@ -100,8 +100,10 @@ hatch, not a session rewrite.
   - **The file is never removed:** a lock on a removed file excludes no one, so a clean close empties `used.lock` and leaves it.
     If somebody removes or replaces it, the commit notices that the path no longer names the locked file and raises `LeaseLostError`; that check is one `stat` per commit.
   - **Fork:** a child inherits the lock with the open file, which would keep the store locked after the parent died and let two processes commit.
-    An `os.register_at_fork` hook therefore closes the file in the child: the parent keeps the lock, and the child's commits raise `LeaseLostError`.
+    An `os.register_at_fork` hook therefore closes the file in the child and marks the inherited store closed: the parent keeps the lock, and every use in the child raises `StoreClosedError`.
     Refusing in the child was chosen over releasing in the parent, because the parent is the one with the live IO thread, and SQLite forbids using its connection across a fork.
+    Reads are refused too: a child that outlived its parent and read, closed or merely dropped the connection made SQLite remove the WAL under the next owner, and commits that owner had acknowledged were lost.
+    For the same reason a connection checkpoints on its end only when the process that opened it closes it (`SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE`).
   - **Mixed versions:** datacrystal up to 0.10.0 takes no kernel lock, so a new version refuses a lock file whose timestamp is younger than `2 * lock_ttl` (the only use left for that parameter), and writes a timestamp in the year 9999 that an old version never sees expire.
     A clean close empties the file, which every version reads as free.
     After a new version was killed, an old one on the same host opens the store once the pid is gone; on another host it refuses until someone deletes `used.lock`, because staying locked is the safe side of that doubt.

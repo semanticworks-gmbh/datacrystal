@@ -42,6 +42,14 @@ class WriterProcess:
         stdin.flush()
         return self._read_answer()
 
+    def answers_until_exit(self) -> list[str]:
+        """Return every further answer; the output ends once the process and its children did."""
+        watchdog = threading.Timer(ANSWER_DEADLINE_SECONDS, self._kill_group)
+        watchdog.start()
+        answers = cast("IO[str]", self.process.stdout).read().split()
+        watchdog.cancel()
+        return answers
+
     def wait_until_stopped(self) -> None:
         """Block until SIGSTOP has taken effect."""
         os.waitpid(self.pid, os.WUNTRACED)

@@ -482,9 +482,10 @@ The contract ([ADR-001](design/ADR-001-concurrency-contract.md)) is **owner conf
 - A paused owner (`SIGSTOP`, `docker pause`, a suspended machine) **keeps the store**: every other open raises `StoreLockedError` until the owner resumes or is killed, however long that takes.
   If a hung process must not block its successor, let your supervisor kill it.
 - **Fork:** the store belongs to the process that opened it.
-  In a child made with `os.fork()`, which includes `multiprocessing` with the `fork` method and `gunicorn --preload`, a commit to the inherited store raises `LeaseLostError`; open the store after the fork, in the one process that writes.
+  In a child made with `os.fork()`, which includes `multiprocessing` with the `fork` method and `gunicorn --preload`, the inherited store counts as closed: every use, reads included, raises `StoreClosedError`, because SQLite forbids using a connection across a fork.
+  Open the store after the fork, in the one process that writes.
   The child does not keep the store locked once its parent is gone.
-  Reading through the inherited store is not checked and not supported, because SQLite forbids using a connection across a fork.
+  An in-memory store is a plain copy in the child and stays usable there.
 - Behind the lock, the commit itself checks too: it raises `LeaseLostError` and writes nothing when `used.lock` was removed or replaced under the open store, or when another writer has committed since this store last did.
   Of two such writers only one commits, and the refused store stays refused, also after `discard()`, until you close it and open it again.
   Reads are not refused: a stale store can return a mix of its own live entities and the new writer's records.
@@ -941,9 +942,9 @@ Everything derives from `dc.DataCrystalError`:
 
 | Error | Meaning |
 |---|---|
-| `StoreClosedError` | operation on a closed store |
+| `StoreClosedError` | operation on a closed store, or in a forked child on the store it inherited |
 | `StoreLockedError` | the store is already open, in another live process (a paused one included) or in this one |
-| `LeaseLostError` | this process no longer owns the store: another writer committed since it opened the store, `used.lock` was removed or replaced, or it is a forked child; refusing to write until the store is opened again |
+| `LeaseLostError` | this process no longer owns the store: another writer committed since it opened the store, or `used.lock` was removed or replaced; refusing to write until the store is opened again |
 | `WrongThreadError` | live entity/store touched from a foreign thread |
 | `EntityEscapeError` | a `submit()` result tried to carry a live entity across the owner boundary |
 | `FrozenEntityError` | mutation of an `@entity(frozen=True)` record |

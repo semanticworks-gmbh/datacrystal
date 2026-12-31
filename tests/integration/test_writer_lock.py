@@ -134,14 +134,14 @@ def test_forked_child_does_not_keep_the_store_of_its_dead_parent(
 def test_forked_child_cannot_commit_to_the_inherited_store(writer: WriterProcess) -> None:
     """Given a process that holds a store at TID 1
     When a child it forked commits to the inherited store and closes it
-    Then the child's commit raises LeaseLostError
+    Then the child's commit raises StoreClosedError
     And the parent commits TID 2
     """
     writer.ask("commit")
 
     outcome = writer.ask("commit-in-fork")
 
-    assert outcome == "LeaseLostError"
+    assert outcome == "StoreClosedError"
     assert writer.ask("commit") == "2"
 
 
@@ -157,6 +157,29 @@ def test_store_stays_locked_after_a_forked_child_closed_it(
 
     with pytest.raises(dc.StoreLockedError):
         dc.Store.open(tmp_path / "s")
+
+
+@pytest.mark.guarantee("INV-10")
+def test_orphaned_child_leaves_the_store_of_its_dead_parent_untouched(
+    writer: WriterProcess, tmp_path: Path
+) -> None:
+    """SQLite checkpoints and removes the WAL on close, under the next owner if there is one.
+
+    Given a writer that committed, forked a child and was SIGKILLed
+    When the child tries a snapshot, closes the inherited store and exits
+    Then the snapshot raises StoreClosedError
+    And the WAL still holds the commit
+    """
+    writer.ask("commit")
+    child = int(writer.ask("fork-and-exit-later"))
+    writer.process.kill()
+    wal = tmp_path / "s" / "data.sqlite-wal"
+    committed = wal.read_bytes()
+
+    os.kill(child, signal.SIGUSR1)
+
+    assert writer.answers_until_exit() == ["StoreClosedError"]
+    assert wal.read_bytes() == committed
 
 
 def test_closed_store_opens_again_while_a_subprocess_is_still_starting(

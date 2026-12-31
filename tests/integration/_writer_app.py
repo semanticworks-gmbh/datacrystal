@@ -2,9 +2,10 @@
 
     python -m tests.integration._writer_app <store-dir>
 
-``commit`` commits one mineral, ``close`` closes the store, ``fork`` leaves a child behind that only
-waits, ``fork-in-c`` one that never ran Python's fork hooks, ``commit-in-fork`` commits and closes
-in a forked child, and ``fork-while-opening`` forks while threads open other stores; each answers
+``commit`` commits one mineral and ``close`` closes the store. ``fork`` leaves a child behind that
+only waits, ``fork-in-c`` one that never ran Python's fork hooks, and ``fork-and-exit-later`` one
+that uses and closes the inherited store on SIGUSR1 and exits. ``commit-in-fork`` commits and closes
+in a forked child, and ``fork-while-opening`` forks while threads open other stores. Each answers
 with one stdout line.
 """
 
@@ -36,8 +37,8 @@ def _answer(text: str) -> None:
 
 def _commit(store: dc.Store) -> None:
     """Answer with the TID of a new commit, or with the name of the error that refused it."""
-    store.store(Specimen(name="quartz"))
     try:
+        store.store(Specimen(name="quartz"))
         _answer(str(store.commit()))
     except dc.DataCrystalError as refusal:
         _answer(type(refusal).__name__)
@@ -56,6 +57,19 @@ def _commit_in_a_forked_child(store: dc.Store) -> None:
         store.close()
         os._exit(0)
     os.waitpid(child, 0)
+
+
+def _fork_a_child_that_exits_later(store: dc.Store) -> None:
+    if os.fork() == 0:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+        _answer(str(os.getpid()))
+        signal.sigwait({signal.SIGUSR1})
+        try:
+            store.snapshot().close()
+        except dc.DataCrystalError as refusal:
+            _answer(type(refusal).__name__)
+        store.close()
+        sys.exit()  # unlike os._exit, this drops the inherited connections
 
 
 def _fork_in_c() -> None:
@@ -104,6 +118,8 @@ def main(path: str) -> None:
                     _answer("closed")
                 case "fork":
                     _fork_a_waiting_child()
+                case "fork-and-exit-later":
+                    _fork_a_child_that_exits_later(store)
                 case "commit-in-fork":
                     _commit_in_a_forked_child(store)
                 case "fork-in-c":

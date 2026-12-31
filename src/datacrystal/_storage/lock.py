@@ -65,6 +65,7 @@ class LeaseLock:
         self._ttl = ttl
         self._clock = clock
         self._file: FileIO | None = None
+        self.on_fork: Callable[[], None] = lambda: None  # runs in a forked child, for the owner
         _LOCKS.add(self)
 
     @property
@@ -146,13 +147,10 @@ _LOCKS: WeakSet[LeaseLock] = WeakSet()
 
 
 def _drop_inherited_locks() -> None:
-    """In a forked child, close every lock file.
-
-    An open copy would keep the store locked after the parent died, and a child that commits
-    would be a second writer: without its file a lock counts as lost.
-    """
+    """In a forked child, close every lock file: a copy would keep a dead parent's store locked."""
     for lock in _LOCKS:
         lock.close()
+        lock.on_fork()
 
 
 if sys.platform != "win32":

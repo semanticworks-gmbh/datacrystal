@@ -23,7 +23,7 @@ ERROR_DANGLING_REF = "dangling-ref"
 
 
 class StoreClosedError(DataCrystalError):
-    """The store has been closed; no further operations are possible."""
+    """The store was closed, or a forked child inherited it; no further operations are possible."""
 
 
 class StoreLockedError(DataCrystalError):
@@ -33,9 +33,8 @@ class StoreLockedError(DataCrystalError):
 class LeaseLostError(DataCrystalError):
     """This process no longer owns the store it has open.
 
-    Another writer committed to it, its ``used.lock`` was removed or replaced, or this is a forked
-    child; writing on could overwrite records, so the store refuses to commit until it is opened
-    again.
+    Another writer committed to it, or its ``used.lock`` was removed or replaced; writing on could
+    overwrite records, so the store refuses to commit until it is opened again.
     """
 
 
