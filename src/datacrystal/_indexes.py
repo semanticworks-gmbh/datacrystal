@@ -73,6 +73,17 @@ def _sorted_run(field: str, keys: Iterable[Any]) -> list[Any]:
         ) from exc
 
 
+# Keys nobody holds stay in a sorted run until this many of them, or an eighth of the run, are
+# there: taking one out moves half the run, so a commit would pay for the size of the class.
+_MIN_DEAD_KEYS = 32
+_DEAD_SHARE = 8
+
+
+def _same_key(old: object, new: object) -> bool:
+    """Report whether an update leaves an indexed value as it was, its type included."""
+    return type(old) is type(new) and old == new
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class QueryPlan:
     """The deterministic execution plan ``store.explain()`` reports.
@@ -135,6 +146,7 @@ class ClassIndexes:
 
     __slots__ = (
         "_building",
+        "_dead_keys",
         "_last_values",
         "_needs_lv_rebuild",
         "_unique_fields",
@@ -162,6 +174,8 @@ class ClassIndexes:
         # point lookups answer from eq[field] unchanged.
         self.sorted_fields: frozenset[str] = frozenset(sorted_fields or ())
         self.sorted_keys: dict[str, list[Any]] = {f: [] for f in (sorted_fields or ())}
+        # Keys in sorted_keys[field] that no object holds any more, so eq[field] lacks them.
+        self._dead_keys: dict[str, set[Any]] = {f: set() for f in (sorted_fields or ())}
         # During the bulk lineage scan, insert() skips the per-key insort (which
         # would be O(K^2) over K distinct keys) — finalize_build() sorts once.
         self._building = False
@@ -239,28 +253,56 @@ class ClassIndexes:
             if field in self.list_fields:
                 if value is None:
                     continue
-                postings_map = self.eq[field]
                 for elem in set(value):
-                    posting = postings_map.get(elem)
-                    if posting is not None:
-                        posting.discard(oid)
+                    self._discard_posting(oid, field, elem)
                 continue
-            eq_col = self.eq.get(field)  # None for a pure-Unique field (#12: no eq postings)
-            if eq_col is not None:
-                postings = eq_col.get(value)
-                if postings is not None:
-                    postings.discard(oid)
+            if field in self.eq:  # not a pure-Unique field (#12: no eq postings)
+                self._discard_posting(oid, field, value)
             if field in self._unique_fields and value is not None:
                 holder = self.unique[field]
                 if holder.get(value) == oid:
                     del holder[value]
 
+    def _discard_posting(self, oid: int, field: str, key: SupportsRichComparison | None) -> None:
+        """Take ``oid`` off ``key``, and drop a key that no object holds any more.
+
+        A leftover key would still be compared: one of another type raises in a range or an
+        ``order_by`` that a snapshot, whose index never held it, answers.
+        """
+        postings = self.eq[field].get(key)
+        if postings is None:
+            return
+        postings.discard(oid)
+        if not postings:
+            del self.eq[field][key]
+            if field in self.sorted_fields and not is_unordered(key):
+                dead = self._dead_keys[field]
+                dead.add(key)
+                if len(dead) > max(_MIN_DEAD_KEYS, len(self.sorted_keys[field]) // _DEAD_SHARE):
+                    self.drop_dead_keys(field)
+
+    def drop_dead_keys(self, field: str) -> bool:
+        """Take the keys nobody holds out of the sorted run; report whether there were any."""
+        dead = self._dead_keys[field]
+        if not dead:
+            return False
+        self.sorted_keys[field] = [key for key in self.sorted_keys[field] if key not in dead]
+        dead.clear()
+        return True
+
+    def any_sorted_key(self, field: str) -> object:
+        """Return one key that an object holds in a ``SortedIndex`` field, or ``None``."""
+        dead = self._dead_keys[field]
+        return next((key for key in self.sorted_keys[field] if key not in dead), None)
+
     def insert(self, oid: int, values: dict[str, Any]) -> None:
         if self._needs_lv_rebuild:  # first write after a cache load (#12)
             self._rebuild_last_values()
         old = self._last_values.pop(oid, None)
+        changed = values
         if old is not None:
-            self._unindex(oid, old)
+            changed = {f: v for f, v in values.items() if f not in old or not _same_key(old[f], v)}
+            self._unindex(oid, {f: old[f] for f in changed if f in old})
         self.extent.add(oid)
         # Snapshot the indexed values into the last_values memory. A list field
         # carries a mutable PersistentList shared with the live entity, so we
@@ -269,11 +311,14 @@ class ClassIndexes:
         snapshot: dict[str, Any] = {}
         for field, value in values.items():
             if field in self.list_fields:
-                self._index_list_field(oid, field, value)
                 snapshot[field] = None if value is None else list(value)
             else:
-                self._index_scalar_field(oid, field, value)
                 snapshot[field] = value
+        for field, value in changed.items():
+            if field in self.list_fields:
+                self._index_list_field(oid, field, value)
+            else:
+                self._index_scalar_field(oid, field, value)
         self._last_values[oid] = snapshot
 
     def _index_list_field(self, oid: int, field: str, value: list[Any] | None) -> None:
@@ -309,6 +354,18 @@ class ClassIndexes:
         # insort's comparison fails (#106 / ADR-004 §4).
         if field not in self.sorted_fields or value is None or is_unordered(value) or self._building:
             return
+        dead = self._dead_keys[field]
+        if value in dead:
+            dead.remove(value)  # still in the run
+            return
+        try:
+            self._insort(field, value)
+        except (TypeError, MixedTemporalIndexError):
+            if not self.drop_dead_keys(field):
+                raise
+            self._insort(field, value)
+
+    def _insort(self, field: str, value: SupportsRichComparison) -> None:
         run = self.sorted_keys[field]
         if run:
             _guard_temporal_comparable(field, value, run[0])
@@ -652,9 +709,7 @@ class IndexManager:
                 key = (ti.cls, field)
                 existing = first.get(key)
                 if existing is None and ci is not None:
-                    run = ci.sorted_keys.get(field)
-                    if run:
-                        existing = run[0]
+                    existing = ci.any_sorted_key(field)
                 if existing is not None:
                     _guard_temporal_comparable(
                         f"{ti.cls.__name__}.{field}", value, existing
@@ -813,19 +868,28 @@ def _range_slice(
     acc = BitMap64()
     if value is None or is_unordered(value):
         return acc
-    keys = ci.sorted_keys[field]
+    try:
+        keys = _keys_in_range(ci.sorted_keys[field], op, value)
+    except TypeError:
+        if not ci.drop_dead_keys(field):
+            raise  # a key that an object holds has another type
+        keys = _keys_in_range(ci.sorted_keys[field], op, value)
     postings = ci.eq[field]
-    if op == ">=":
-        lo, hi = bisect_left(keys, value), len(keys)
-    elif op == ">":
-        lo, hi = bisect_right(keys, value), len(keys)
-    elif op == "<=":
-        lo, hi = 0, bisect_right(keys, value)
-    else:  # "<"
-        lo, hi = 0, bisect_left(keys, value)
-    for key in keys[lo:hi]:
-        acc |= postings[key]
+    for key in keys:
+        holders = postings.get(key)
+        if holders is not None:
+            acc |= holders
     return acc
+
+
+def _keys_in_range(run: list[Any], op: str, value: SupportsRichComparison) -> list[Any]:
+    if op == ">=":
+        return run[bisect_left(run, value):]
+    if op == ">":
+        return run[bisect_right(run, value):]
+    if op == "<=":
+        return run[:bisect_right(run, value)]
+    return run[:bisect_left(run, value)]  # "<"
 
 
 def readable_bitmap(p: Principal, ci: ClassIndexes) -> BitMap64 | None:
@@ -1029,6 +1093,9 @@ def _unordered_tail(postings: dict[Any, BitMap64], matched: BitMap64) -> BitMap6
     return tail & matched
 
 
+_NOBODY = BitMap64()  # the holders of a key that is still in a sorted run but in no object
+
+
 def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
                     descending: bool) -> list[int]:
     """Order ``matched`` OIDs by an **indexed** ``field`` straight from its postings (#25).
@@ -1046,7 +1113,7 @@ def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
         keys = sorted((k for k in postings if not is_unordered(k)), reverse=descending)
     out: list[int] = []
     for key in keys:
-        out.extend(postings[key] & matched)
+        out.extend(postings.get(key, _NOBODY) & matched)
     out.extend(_unordered_tail(postings, matched))
     return out
 
@@ -1071,7 +1138,7 @@ def windowed_index_order(ci: ClassIndexes, matched: BitMap64, field: str,
         keys = iter(sorted((k for k in postings if not is_unordered(k)), reverse=descending))
     out: list[int] = []
     for key in keys:
-        out.extend(postings[key] & matched)
+        out.extend(postings.get(key, _NOBODY) & matched)
         if len(out) >= stop:
             return out[offset:stop]
     out.extend(_unordered_tail(postings, matched))  # reached only if the window needs them
