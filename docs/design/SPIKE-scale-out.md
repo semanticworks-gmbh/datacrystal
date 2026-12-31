@@ -12,10 +12,16 @@ Can that limit be lifted, does it make reads or writes faster, and does it make 
 
 ## Verdict
 
-- **Keep one writer and SQLite.** No design made one store write faster by adding processes, and none made datacrystal simpler.
-- **The first bottleneck is not the worker count.** Every commit makes the next snapshot query rebuild its whole index: about 240 ms at 100,000 specimens and 2.8 s at 1,000,000. With 5 commits per second the documented `read_snapshot` web pattern falls from about 3,300 to about 30 indexed queries per second.
-- **Fix that first (#105), with one worker.** Carrying the index forward by the commit delta took 0.7 to 2.5 ms and brought the same routes back to about 2,400 queries per second. Read workers would need it anyway.
-- **Read workers are feasible later:** one writer process plus N readers gave about 3 times the reads with 4 workers. They fit [SCALING.md](SCALING.md) Tier 1 and need an ADR, not a change to the *Never* list.
+- **Keep one writer and SQLite.**
+  No design made one store write faster by adding processes, and none made datacrystal simpler.
+- **The first bottleneck is not the worker count.**
+  Every commit makes the next snapshot query rebuild its whole index: about 240 ms at 100,000 specimens and 2.8 s at 1,000,000.
+  With 5 commits per second the documented `read_snapshot` web pattern falls from about 3,300 to about 30 indexed queries per second.
+- **Fix that first (#105), with one worker.**
+  Carrying the index forward by the commit delta took 0.7 to 2.5 ms and brought the same routes back to about 2,400 queries per second.
+  Read workers would need it anyway.
+- **Read workers are feasible later:** one writer process plus N readers gave about 3 times the reads with 4 workers.
+  They fit [SCALING.md](SCALING.md) Tier 1 and need an ADR, not a change to the *Never* list.
 
 ## Ideas compared
 
