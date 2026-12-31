@@ -397,7 +397,9 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   Every read surface gives the same answer for a condition, with or without an index; only `query()` and `query_iter()` evaluate a residual on the live instance, buffered edits included.
 - **A reference compares by the entity it points to**, whatever stands on either side: the entity, a `dc.Lazy` handle, a `dc.Ref` or a snapshot view (`F.locality == azurite_mine`, `.in_([...])`, and lists of references with `==`).
   An entity that was never stored matches nothing.
-  A tuple equals the list it is stored as, and NaN equals nothing.
+- **A value compares by the form it is stored in**: a tuple equals the list, and an `Enum` member, a `UUID` or a `timedelta` equals the plain value its record holds.
+  NaN equals nothing, inside a list or dict neither.
+  Do not order by a `timedelta` or compare it with `<` or `>`: a record holds a string that does not sort by duration, so only a live, never reopened entity answers such a range.
 - Every read API takes an entity class **or** a Condition (symmetry, 2026-06-12): `query(Mineral)` hydrates the **full extent** — the expensive shape, same cost as any non-indexed predicate; prefer `count()`/`pluck()` when you don't need live entities.
 - **`dc.Condition`** — The query AST a read takes in place of an entity class; `dc.fields(C)` comparisons and `&`, `|`, `~` build it.
 - `query()`/`pluck()` (and `snap.query()`/`snap.all()`) take `limit=`/`offset=` to window the result.

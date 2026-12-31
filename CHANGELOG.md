@@ -58,7 +58,8 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - A condition on a reference gives one answer on every read surface.
   Before, `query()` and `query_iter()` compared a `dc.Lazy` handle by object identity, so `F.locality == mine` found nothing where `count()`, `pluck()` and a snapshot found the match, and `!=` found everything; a list of references did not match in `count()` and `pluck()` either.
   A `dc.Ref`, as `pluck()` returns it, a snapshot view and a `dc.Redacted` twin now name their record in a condition too, and `store.incoming()` takes a twin.
-- A tuple in a condition equals the list it is stored as, live and in a snapshot alike.
+- A value in a condition compares by the form it is stored in on every read surface: a tuple as the list, an `Enum` member, a `UUID` or a `timedelta` as the plain value, and a NaN inside a list or dict equals nothing.
+  Before, `query()` found the live entity that was given such a value and `count()` did not.
 - An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.

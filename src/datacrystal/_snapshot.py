@@ -14,9 +14,12 @@ import threading
 import warnings
 from collections.abc import Iterable, Iterator, Mapping
 from decimal import Decimal
+from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, BinaryIO, Self, cast
+from uuid import UUID
 
+import msgspec
 from pyroaring import BitMap64, FrozenBitMap64
 
 from datacrystal._conditions import (
@@ -26,6 +29,7 @@ from datacrystal._conditions import (
     Or,
     Pred,
     apply_window,
+    is_nan,
     is_unordered,
     parse_order_by,
     query_target,
@@ -227,13 +231,26 @@ def reference_oid(value: object) -> int | None:
     return None
 
 
+# Types whose instances a record gives back as they are; decided by one lookup, because the fields
+# of every residual row pass through here.
+_STORED_AS_IS = frozenset(
+    {type(None), bool, int, str, bytes, _dt.datetime, _dt.date, _dt.time}
+)
+
+
 def stored_form(value: object) -> object:
     """Map a value onto the form its record holds, the one form in which surfaces can compare.
 
     A live entity, a snapshot view and a decoded record hold the same reference as a handle, a
-    ``Ref`` and a ``RefToken``, and a tuple is stored as a list.
+    ``Ref`` and a ``RefToken``; a tuple is stored as a list, and an ``Enum`` member, a ``UUID`` or
+    a ``timedelta`` as a plain value.
     A reference without an OID stays what it is, so it equals only itself.
     """
+    if type(value) in _STORED_AS_IS:
+        return value
+    if isinstance(value, (float, Decimal)):
+        # Containers compare by identity first, so a shared NaN object would equal itself.
+        return type(value)("nan") if is_nan(value) else value
     oid = reference_oid(value)
     if oid is not None:
         return RefToken(oid)
@@ -243,6 +260,8 @@ def stored_form(value: object) -> object:
         return [stored_form(item) for item in cast("Iterable[object]", value)]
     if isinstance(value, Mapping):
         return {k: stored_form(v) for k, v in cast("Mapping[Any, object]", value).items()}
+    if isinstance(value, (Enum, UUID, _dt.timedelta)):
+        return stored_form(msgspec.to_builtins(value))
     return value
 
 
@@ -255,21 +274,14 @@ class _StoredPred(Pred):
         return self.matches(stored_form(getattr(obj, self.field)))
 
 
-# A literal of one of these types equals the same field values on every surface.
-_SCALAR_LITERALS = (str, int, float, bytes, bytearray, Decimal, _dt.date, _dt.time, type(None))
-
-
 def stored_condition(cond: Condition) -> Condition:
-    """Rewrite a residual so it gives one answer over live entities, views and decoded rows.
-
-    A predicate on scalars is kept as it is, so the common residual pays nothing per row.
-    """
+    """Rewrite a residual so it gives one answer over live entities, views and decoded rows."""
     if isinstance(cond, Pred):
-        literals = cond.value if cond.op == "in" else (cond.value,)
-        if all(isinstance(literal, _SCALAR_LITERALS) for literal in literals):
-            return cond
-        stored = tuple(stored_form(literal) for literal in literals)
-        return _StoredPred(cond.cls, cond.field, cond.op, stored if cond.op == "in" else stored[0])
+        if isinstance(cond.value, _dt.timedelta) and cond.op not in ("==", "!="):
+            return cond  # the stored string does not sort by duration; a record refuses loudly
+        literal = (tuple(stored_form(v) for v in cond.value) if cond.op == "in"
+                   else stored_form(cond.value))
+        return _StoredPred(cond.cls, cond.field, cond.op, literal)
     if isinstance(cond, And):
         return And(tuple(stored_condition(p) for p in cond.parts))
     if isinstance(cond, Or):
