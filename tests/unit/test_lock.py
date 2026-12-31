@@ -236,3 +236,19 @@ def test_release_after_a_lost_lease_keeps_the_intruders_lock_file(
     """
     usurped_lease.release()
     assert json.loads(lock_path.read_text())["token"] == "intruder"
+
+
+def test_store_opened_by_a_relative_path_commits_after_a_chdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Given a store opened by a relative path in a process that then changed its directory
+    When it commits a mineral
+    Then the commit has TID 1
+    """
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path)
+    with dc.Store.open("s") as store:
+        monkeypatch.chdir(tmp_path / "elsewhere")
+        store.store(Mineral(qid="Q1", name="quartz"))
+
+        assert store.commit() == 1

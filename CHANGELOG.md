@@ -61,6 +61,7 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - A value in a condition compares by the form it is stored in on every read surface: a tuple as the list, an `Enum` member, a `UUID` or a `timedelta` as the plain value, and a NaN inside a list or dict equals nothing.
   Before, `query()` found the live entity that was given such a value and `count()` did not.
 - An entity that was never stored matches nothing in a condition; before, `query()` returned nothing and `count()`, `pluck()` and a snapshot raised `QueryError`.
+- A store opened by a relative path keeps working after the process changes its directory; before, `snapshot()` and sometimes `close()` failed.
 - A writer paused past its lease can no longer overwrite the records of the process that took the store over.
   Before, a commit between the takeover and the next lease refresh reused the new writer's TID and replaced its records, and `verify()` reported nothing; now the commit checks the persisted TID in its own transaction and raises `LeaseLostError`, with nothing written and no delta delivered.
   A refused store stays refused until it is closed and opened again, and `discard()` does not make a stale store a writer again, whether it runs before or after the first refusal (a rejected federation submit discards on its own).

@@ -655,7 +655,7 @@ class Store:
         from datacrystal._storage.lock import LeaseLock  # sqlite3/locking stay lazy
         from datacrystal._storage.sqlite import SqliteBackend
 
-        directory = Path(path)
+        directory = Path(path).absolute()  # a later chdir must not move the store
         directory.mkdir(parents=True, exist_ok=True)
         lock = LeaseLock(directory / "used.lock", ttl=lock_ttl)
         lock.acquire()
