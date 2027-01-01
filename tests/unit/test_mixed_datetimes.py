@@ -242,6 +242,18 @@ def test_new_mix_within_one_commit_is_refused_beside_stored_finds(store: dc.Stor
         store.commit()
 
 
+def test_new_mix_within_one_commit_is_refused_before_any_index_is_built(store: dc.Store) -> None:
+    """Given a class that was never read, so that it has no index
+    When a naive and an aware find are stored in one commit
+    Then the commit is refused
+    """
+    store.store(Find("Alps", NAIVE))
+    store.store(Find("Eifel", AWARE))
+
+    with pytest.raises(dc.MixedTemporalIndexError):
+        store.commit()
+
+
 def test_new_mix_is_refused_after_a_reopen_over_the_index_cache(
     store_factory: StoreFactory,
 ) -> None:
