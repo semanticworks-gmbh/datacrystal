@@ -1,145 +1,281 @@
-# SPIKE: blob bytes as files beside the store file
+# SPIKE: blobs as files, backup as a directory
 
-**Status:** evidence for [ADR-010](ADR-010-blob-store.md), which is proposed; nothing here is built in the engine.
-**Date:** 2027-01-01.
-**Method:** a throwaway prototype on commit b83b740, five rounds; after each of them somebody else attacked the prototype and the text with real stores.
-S3 was always a directory.
+## Summary
 
-**[M]** is measured, **[C]** calculated or read from the code or SQLite's documentation, **[A]** assumed.
-The machine was shared and busy (load 13 to 20, in the containers up to 90), so timings are rough; the rest are correctness checks.
+1. This page is the evidence for [ADR-010](ADR-010-blob-store.md); nothing here is built in the engine.
+2. Blobs as files work: 100 rounds with killed writers lost 0 of 10,960 acknowledged changes.
+3. They make backups and moves small, but no store faster, and small blobs get slower.
+4. A backup needs one function in the library, `store.backup(directory)`; restic does the rest.
+5. 352 backups made under attack were restored, and 512,025 documents compared: 0 differences.
+6. The copy uses SQLite's backup API, not `VACUUM INTO`, and restic needs `--ignore-inode`.
+7. Expiry counts from the newest backup, so an idle store still needs one backup a day.
+8. The simple form replaces the earlier restore command, backup folder names and clean-up rules.
+9. Not tested: real S3, Kubernetes, a replicated disk, a real power loss.
+10. The prototype is throwaway code, and nobody else has reviewed its backup part.
 
-## What the rounds changed
+**[M]** is measured, **[C]** calculated or read from code or documentation, **[A]** assumed.
+The machine was shared and busy, so timings are rough.
+Date: 2027-01-01.
 
-| Round | Found | Answer |
+## Backup
+
+### The function
+
+`tid = store.backup(directory)`, from any thread, also on `AsyncStore`.
+It is about 25 lines in the prototype.
+
+1. Open a read view.
+   While it is open, a sweep that would take one of its files is refused.
+2. Copy `data.sqlite` with the backup API into `<directory>.part`.
+3. Hard-link the blob files its records name.
+   On another disk, copy them instead.
+4. Close the view, sync everything, rename `.part` to the real name.
+
+- An existing target is refused.
+  A killed backup leaves only `.part`, and the next call removes it [M].
+- A sweep in the store cannot damage the backup directory, nor the other way round [M].
+- It works the same for stores with blobs inside SQLite [M].
+- A missing blob file stops the backup, and no directory appears [M].
+  The prototype raises `FileNotFoundError`; the engine should raise `BlobMissingError`.
+- A hard link is not a second copy: a disk fault hits both.
+  Only the upload is a backup.
+- 15 tests pass on macOS and Linux.
+  Five protections were removed one at a time; each was found by a test [M].
+
+### Backup API or `VACUUM INTO`
+
+Upload by restic for a 239 MB store file, whose first backup was 90 MB [M]:
+
+| Change | Backup API | `VACUUM INTO` |
 |---|---|---|
-| 1, 2 | with a blob directory anywhere, old copies of a store could delete blobs of the new one | the blobs belong to the store directory |
-| 3 | after a killed sweep, the next one reported success although a power loss could bring a file back | the first sweep after an open syncs all blob directories |
-| 4 | five false promises, listed below | this version |
-| 5 | one way to an incomplete backup, and gaps in the steps to delete a document for good | corrected in the ADR only, see the next section |
+| nothing | 0.02 MB | 0.02 MB |
+| 100 new documents | 1.1 MB | 0.7 MB |
+| 1 changed | 0.75 MB | 71 MB |
+| 20 changed | 5.9 MB | 48 MB |
+| 200 changed | 37 MB | 89 MB |
+| 20 deleted | 7.7 MB | 83 MB |
 
-### Round 5, found in this version
+- `VACUUM INTO` repacks all pages, so one document of another size shifts most of the file.
+- 100 new and 20 changed documents together gave 5 to 9 MB in 11 of 12 cases, and 43 MB once.
+  The cause is not proven.
+- The backup API also copies free pages, and deleted text was found there.
+  `PRAGMA secure_delete=ON` stops this for new deletions.
+  The commit median stayed the same on macOS; p99 rose from about 0.3 to 2.9 ms.
+  Text deleted earlier needs one `VACUUM`.
+  This is a separate fix for the engine, with or without ADR-010.
+  Without it, deleted text can also be in new backups, so expiry alone does not remove it.
 
-The prototype was not changed after this round; the ADR marks these rules with **[after the prototype]**.
+### Cost
 
-| Found [M] | Consequence |
+Linux container, restic 0.20.0, S3 server on the same machine; real S3 adds network time [M]:
+
+| Case | Result |
 |---|---|
-| A store closed while its backup thread still uploads handed its folder to the next pod. The clean-up of the old job deleted a blob the new job had uploaded but not yet published: 2 of 524 backups were incomplete, with restarts about once per second | `backup-folder` is not written while a backup runs. With this, 0 of 144 backups were incomplete, and the 120 tests pass |
-| After a deletion for good, the newest backup could be restored only by adding the missing names one by one | a new backup before the deletion in S3, and an error that names all missing blobs |
-| Replaced versions of a document, and backups from before `move_blobs_out()`, kept the bytes without a message | both are named in procedure 3 |
-| With a leftover log but no store file, the store opened empty, and a sweep deleted 5 of 5 blobs | opening is refused whether a log is there or not; the 120 tests pass with this |
+| 1,000 blobs, 1 GB, nothing new: copy and links | 0.03 to 0.05 s |
+| the same, restic with `--ignore-inode` | 0.75 s, 0.6 MB read, 144 MB memory |
+| the same, restic without it | 1.6 s, 1,000 MB read |
+| first upload of this 1 GB | 8.4 s, 263 MB memory |
+| 20,000 blobs of 20 KB, nothing new | links 0.5 s, restic 0.95 s |
+| commits during a backup, store file of 246 MB | median 0.16 to 0.18 ms, alone 0.14 to 0.15 ms |
+| 20 stores, 1 changed, the others skipped | 0.7 s |
 
-What held: 59 restores with 89 kills of the command, all complete; two runs of 80 s with 73 kills and 509 backups, none incomplete; no bytes of deleted small blobs in any file.
-The step "close while a backup runs" is still missing in the model.
+- On the owner thread the copy of 246 MB blocks for 0.7 s, so use another thread.
+- Without `--ignore-inode`, restic reads every blob again, because a new link changes the file's ctime.
+  It uploads nothing twice.
+- A 240 MB store that always changes, saved every 5 minutes, writes about 69 GB a day to its disk [C].
+- A store that keeps gigabytes of blobs in SQLite is copied as a whole each time.
 
-### Round 4
+### Attack
 
-**The five points of round 4** [M], each now a test:
+- Five rounds, two pods writing into one repository, the last round with blobs still in SQLite [M].
+- 137 pods killed, 38 uploads killed, 27 prunes started and 8 of them killed, over 43,000 acknowledged commits.
+- All 352 remaining backups were restored and compared: 0 wrong.
+  `restic check --read-data` found no error in five repositories.
+- With the S3 server away for 20 s, the upload went on by itself.
+- A restore was killed 25 times: every directory with the real name was complete.
 
-| Attack | Previous prototype | Now |
-|---|---|---|
-| delete one document for good, by the written steps | other deleted documents vanished from published backups; after an earlier or failed sweep the document stayed in S3 | the blob's own name, noted before; the sweep returns no names |
-| an old copy runs its own backup job | it deleted blobs that the new pod had uploaded but not yet published | one backup folder per directory, by itself |
-| a pod starts before or during a restore | its sweep deleted 5 of 5 restored blobs; or its old log blocked the restore, or showed 0 of 5 records | a command with a lock and a marker; opening checks before SQLite creates a file |
-| small blobs are deleted and moved out | up to 4 whole documents of 60 to 500 bytes stayed in `data.sqlite` | `VACUUM` and an emptied log |
-| a stream outlives its snapshot object | the sweep deleted the file under it | the stream keeps the view alive, so the sweep refuses |
+### Format and tool
 
-**Found in this round, in the prototype itself** [M], both fixed and tested:
+- **SQLite, not Parquet.**
+  The store file holds identity, types and references exactly, and a restore only opens it.
+  There is no way back from the Parquet mirror [C].
+  Size is no reason: 78,000 documents were 90 MB in restic and 100 MB as Parquet with three plain columns [M].
+- **restic** has history, encryption, deduplication, expiry and S3 in one program.
+- **Kopia** was faster with nothing new, and with 128 KB chunks uploaded 3 to 5 times less for the store file [M].
+  That size is fixed when the repository is created, and it needs a connection file.
+  An option if uploads become a cost.
+- **rclone or `aws s3 sync`** has no history, uploads the whole store file, and a killed run can mix old and new files [C].
 
-- A large commit that was killed leaves blob bytes in the log of a store without any blob row.
-  The previous prototype took such a store as free of old blobs, and a sweep reported success with the bytes still there.
-- A restore failed when every blob of a backup had been deleted for good; the random histories found it.
+## Rules for operations
 
-## Checks of this version
+**Backup job**
 
-| Check [M] | Result |
+- Use one repository per store, a fixed `--host`, always the same staging path, and `--retry-lock 5m`.
+- Keep by time: `restic forget --keep-within 30d --prune`.
+  Run it in one separate job, for example once a day.
+- **Make one backup a day even when nothing has changed.**
+  restic counts the 30 days from the newest backup.
+  A store idle since a deletion 60 days ago kept the deleted blob after `forget`; after one more backup, `forget` removed it [M].
+- A killed prune leaves a lock that stops backups with exit code 11 [M].
+  `restic unlock` removes locks older than 30 minutes [C].
+  `unlock --remove-all` is safe only when no other restic runs.
+- Raise an alarm when backups fail.
+- Delete the staging directory after the upload, because its links keep swept files on the disk.
+
+**Restore on an empty disk, before the pod starts** (`set -e`, then):
+
+```sh
+[ -e /data/store/data.sqlite ] && exit 0
+rm -rf /data/store.part
+restic restore "$ID:/data/staging" --target /data/store.part
+sync
+mv /data/store.part /data/store
+```
+
+- `/data` is the mounted disk.
+  `/data/store` must not exist yet, otherwise `mv` puts the restored directory inside it.
+- Any error must stop the pod.
+  Creating a store for a new organization is its own explicit step; "no backup found" must never lead to an empty store.
+- With S3 away, restic was still trying after 25 s, and the pod waits [M].
+- `latest` is the newest by time, not the right one.
+  In a test it was an old copy with 1 document of 7 [M].
+  After an accident a person chooses; a tag such as `--tag tid123` helps.
+- Never copy a store file into a directory that holds another store's files: SQLite can apply the old `-wal` file.
+- To move a store to another disk, stop the pod, copy the directory under a temporary name, `sync`, rename it, and start.
+
+### Remove one blob from all backups at once
+
+1. Note the file name: `f"{handle.blob_oid:x}-{handle.hash.hex()}"`.
+   Every replaced version has its own name.
+2. Delete the record, commit, sweep.
+   Wait until no backup is running, and delete the staging directory.
+3. `restic rewrite --forget --exclude '*<file name>'`, then `restic prune`.
+
+- The file is then in no backup, and the old backups still open.
+  Only that document raises `BlobMissingError` [M].
+- After a restore of such a backup, `store.backup` fails until this record is deleted [M].
+- Record text, and blobs that were still in SQLite, stay until the backup expires.
+  S3 object versions can keep bytes longer.
+
+## Rules for the implementation
+
+These came out of five earlier rounds of attack on the files themselves.
+
+**Names and opening**
+
+- A file is `blobs/<OID div 4096, hex>/<OID, hex>-<sha256, hex>`.
+  The OID alone is not safe, because it is given out again after a failed commit or a restore.
+- The hash in the name shows whoever can list the files whether a known document is there.
+  Files have mode 0600, directories 0700.
+- Opening is refused when `blobs/` holds blobs and there is no store file, whether a log lies there or not; when the store names files and `blobs/` is missing; and when `blobs/` is a link or on another disk.
+- The first open with `blobs="files"` stamps format 3.
+  The store remembers the setting, so later opens do not need the option.
+
+**Commit**
+
+- Write to `blobs/tmp/`, `fsync`, rename, `fsync` the directories, flush the drive once, and only then run the SQLite transaction.
+- A directory counts as durable only after this process has synced its parent.
+- A file that is already there is compared and synced again.
+  A failed commit deletes nothing and takes no TID.
+- The syncs stay on with `durability="interval"`; `"never"` skips them.
+
+**Sweep**
+
+- Refuse while a snapshot, stream or backup older than the current TID is open.
+  A stream keeps its view alive by itself.
+  The pool of `datacrystal[web]` gives up its idle snapshot first.
+- Delete the rows and flush them, then delete the files, then sync the directories.
+  The first sweep after an open syncs all directories, because an earlier one may have been killed.
+- Touch only names of the two patterns this module writes, and make the ownership checks of a commit.
+- A commit that names a swept blob raises `DanglingRefError`.
+
+**Move out of SQLite**
+
+- Copy the used blobs, drop the rows, `VACUUM`, and empty the log.
+  Without `VACUUM`, small blobs stayed readable in `data.sqlite` [M].
+- If an open snapshot prevents the last step, it raises and can be repeated.
+
+**Reading:** a whole read checks the SHA-256; a range read through `open_blob` does not, as today.
+
+## Evidence for the files
+
+The earlier prototype had the same file, commit, sweep and move code, and another backup [M]:
+
+| Check | Result |
 |---|---|
-| tests, macOS and Linux container | 120 pass |
-| the same tests on the previous prototype | 33 of the 93 that can run there fail, 2 of them only because a call is missing or returns something else |
-| protections taken out of the prototype, one at a time | 41 of 41 are found by a test |
-| exhaustive model | 12 scopes, 1,782,237 states, no violation; without any one of 19 rules a violation |
-| the model's steps on the prototype with real stores, Linux container | all 21,097 transitions of 9 smaller scopes, 121,584 compared steps, 0 differences; 9 removed protections are each found |
-| 300 random histories of 70 steps | 0 failures; 7 removed protections are each found, the two rarest in only 2 of 120 histories |
-| 100 rounds with SIGKILL of a writing process (40 macOS, 60 Linux) | 10,960 acknowledged changes, 0 lost |
-| 60 rounds with SIGKILL of the restore command (30 and 30) | 75 kills; 59 starts in between were all refused; every restore was complete in the end |
-| 25 kills while 200 old blobs were moved out | 0 lost, no deleted bytes left |
-| existing test suite with every SQLite store on files | 4 tests fail; they pin the table list or format 2 |
+| its 120 tests, macOS and Linux | pass |
+| protections removed one at a time | 41 of 41 found by a test |
+| exhaustive model, 12 scopes | 1,782,237 states, no violation |
+| the model's steps on real stores | 21,097 transitions, 0 differences |
+| 300 random histories of 70 steps | 0 failures |
+| 100 rounds with a killed writer | 10,960 acknowledged changes, 0 lost |
+| 25 kills during a move out of SQLite | 0 lost, no deleted bytes left |
+| the engine's own suite with every store on files | 4 tests fail, which pin the table list or format 2 |
 
-**The model** contains: put, commit, delete, sweep, kill, power loss, snapshots and streams that outlive them, backups and clean-up of S3 by every copy, a restore in single steps with a pod that starts at any time, moves, old copies that open again, and the deletion of one document for good.
+- The model treats a power loss as the loss of unsynced steps.
+  It does not know small blobs inside SQLite pages.
+- After the change to the simple backup, 73 of the old prototype's tests pass, 27 are skipped and 20 fail.
+  From the short failure lines, the 20 use the removed calls or expect the removed refusals; they were not examined one by one.
 
-Its limits:
+### Size and speed
 
-- at most three copies, five writes, three backups and two crashes
-- a power loss is the loss of all commits after some earlier flush, the return of any file whose deletion was not synced, and the loss of restored files that were not synced
-- small blobs inside SQLite and the bytes of pages are not in it; only tests cover them
-- it allows deleting a document for good only when no other copy has it, as the procedure demands
-- it does not restore a backup that lacks a document on purpose; tests and random histories do
-
-## What `move_blobs_out()` needs
-
-macOS, load 15 to 17 [M]; "beside it" is the most extra disk space in the store directory:
-
-| Store | Store file before and after | Time, of it the rebuild | Beside it |
-|---|---|---|---|
-| 1,000 blobs of 1 MB, little text | 1,002 to 0.7 MB | 2.0 s, 0.1 s | 1,002 MB |
-| 20,000 blobs of 20 KB, little text | 422 to 13 MB | 18 s, 0.2 s | 404 MB |
-| 20,000 blobs of 500 bytes, little text | 24 to 13 MB | 16 s, 0.2 s | 14 MB |
-| 2,000 blobs of 10 KB, 400 MB of text | 422 to 402 MB | 5.6 s, 3.4 s | 426 MB |
-
-- So the free space must hold all used blobs, or the remaining store file, whichever is larger, plus a reserve.
-- `VACUUM` also writes a temporary file as large as the remaining store file, in the system's temp directory [C].
-  It is not in these numbers.
-
-## Backup, restore and retries
-
-macOS [M]:
-
-- **Backup beside the owner thread:** store file of 205 MB, load 18.
-  The copy took 0.9 to 1.1 s in another thread.
-  Commits took 0.4 ms in the median, 0.3 ms without a backup; the longest took 117 ms, 30 ms without.
-- **Restore command**, load 13 to 14, from a directory on the same disk: 1,000 blobs of 1 MB in 1.6 s, 5,000 of 20 KB in 2.0 s.
-  With all blobs there already, as after a copy in advance: 0.7 and 0.4 s.
-  From S3 the download decides.
-- **Refused sweeps** (measured by the checker of round 4): with four readers that never pause, 579 of 581 sweeps right after a commit were refused.
-  With a new try every 10 ms and no other commit, each of 20 sweeps worked after 2 to 5 tries.
-
-## Size and speed
-
-4,000 blobs of 1 MB, one per commit, `"interval"`, on a busy machine where equal runs differ by up to three times.
-From rounds 1 and 3, which wrote files the same way; not repeated [M]:
+4,000 blobs of 1 MB, one per commit, `"interval"`; equal runs differ by up to three times [M]:
 
 | | Bytes in SQLite | Files |
 |---|---|---|
 | store file | 4,200 MB | 0.6 MB, and 4,194 MB of blobs |
-| import, macOS / Linux container | 26 to 36 s / 20, 44 s | 27 to 33 s, once 79 s / 11, 33 s |
+| import, macOS / Linux | 26 to 36 s / 20, 44 s | 27 to 33 s, once 79 s / 11, 33 s |
 | one 4 KB blob per commit, Linux / macOS | 0.2 / 0.5 to 0.7 ms | 1.3 to 1.8 / 7 to 10 ms |
 | whole read of 1 MB, macOS / Linux | 0.3 / 1.1 ms | 0.7 to 0.9 / 0.9 ms |
 | sweep of one file / of 2,000 files of 4 KB, macOS | not possible | 12 ms / 0.3 to 0.6 s |
 
-So this is for documents, and for backups and moves, not for making a store faster; **small blobs get clearly slower.**
+With four readers that never pause, 579 of 581 sweeps right after a commit were refused.
+Trying again every 10 ms, each of 20 sweeps worked after 2 to 5 tries [M].
 
-## The owner mark, for a place outside the store directory
+### Moving blobs out of SQLite
 
-Only needed if blobs later live on S3 or in any other place that copies of a store share.
-A number that only rises is not enough: after a failed open an old copy came back without force and deleted 5 of 5 new blobs [M].
-The rule that holds: the root names its owner with a random mark; the store file keeps **two marks, the one last found in the root and the one about to be written**, and opens without force only if the root holds exactly one of them.
+macOS [M]; "extra space" is the most that was needed in the store directory:
 
-- A root that holds blobs but no mark is refused without force.
-- To release a root that the wrong store has claimed: close that store, delete the file `owner`, open the right store with force.
-- Force must not be a permanent setting, because it switches the protection off.
-- One gap stays: a pod paused between the check and the deletion can delete one file that the new owner needs, if the new owner's copy is older than the deletion, or if it has just written the same document.
+| Store | Store file before and after | Time | Extra space |
+|---|---|---|---|
+| 1,000 blobs of 1 MB, little text | 1,002 to 0.7 MB | 2.0 s | 1,002 MB |
+| 20,000 blobs of 20 KB, little text | 422 to 13 MB | 18 s | 404 MB |
+| 20,000 blobs of 500 bytes, little text | 24 to 13 MB | 16 s | 14 MB |
+| 2,000 blobs of 10 KB, 400 MB of text | 422 to 402 MB | 5.6 s | 426 MB |
 
-Checked in round 3 [M]: a model with eleven scopes and 5,763,262 states, no violation; without any one of 15 rules a violation.
-Its steps on a prototype: all 78,430 transitions of four smaller scopes, 0 differences, and samples of two larger ones.
+`VACUUM` also writes a temporary file as large as the remaining store file, in the system's temp directory [C].
+
+## What the simple backup replaced
+
+| Removed from the ADR | Why it is not needed | What remains |
+|---|---|---|
+| a restore command with lock and marker | "beside, then rename" gives a whole directory or none | files copied by hand are not protected |
+| a backup folder name per directory | restic never overwrites a backup | `latest` can be an old copy's |
+| own clean-up rules for S3 | `forget` and `prune` | a killed prune can stop backups for a while |
+| lists of blob names, and restoring without some of them | a backup that lacks a removed blob still opens | its record must be deleted after a restore |
+| a property for the file name | OID and hash are on the handle | |
+| a check of all blobs in the store | a whole read checks its hash, `restic check --read-data` the backups | a damaged file is found when it is read |
+
+## Blobs outside the store directory, for later
+
+Needed only if blobs live on S3 or in another place that copies of a store share.
+
+- A number that only rises is not enough: an old copy came back without force and deleted 5 of 5 new blobs [M].
+- What held: the place names its owner with a random mark.
+  The store file keeps two marks, the one last found and the one about to be written, and opens only if the place holds one of them.
+- A model of this with 5,763,262 states found no violation [M].
+- One gap stays: a pod paused between the check and the deletion can delete one file the new owner needs.
 
 ## Not tested
 
-- A real power loss, a replicated disk, real S3, Litestream, a Kubernetes cluster, x86 and Windows.
-- The backup folder's check by inode and file system number on XFS, and across two real disks: it passed on APFS, ext4, overlayfs and tmpfs, each time within one file system.
-- More than 4,000 files of 1 MB or 4.2 GB in one store.
-- `verify(blobs=True)` is only decided, not built.
+- Real S3, Kubernetes, a replicated disk, a real power loss, XFS, x86, Windows.
+- A full disk during the copy.
+  By design it raises, and only `.part` stays.
+- restic over months with thousands of backups, and several GB of blobs in the backup rounds.
+- `secure_delete` with large blobs inside SQLite; it will write more.
 
 ## A defect of today's engine, for its own issue
 
 A pod is killed on an empty store directory, and then a good `data.sqlite` is renamed into place.
-The store opens without an error and shows 0 of 5 records, because SQLite uses the old `-wal` file [M, by the checker of round 4].
-The marker in fresh backups and the restore command close this for stores of this ADR; a file copied by hand from a closed store is still not recognized.
+The store opens without an error and shows 0 of 5 records, because SQLite uses the old `-wal` file [M].
+"Beside, then rename" of the whole directory avoids it; a store file copied by hand does not.
