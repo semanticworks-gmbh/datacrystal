@@ -4,11 +4,26 @@
 **Date:** 2026-12-31, last run 2027-01-01.
 **Method:** the prototype and unchanged main, both on commit b83b740, on one shared Mac (arm64), always run in turn.
 Every timing names the load of the machine; compare only values of the same run.
-The prototype was checked independently three times.
-Each check found errors in it or in its description; what follows is the fourth form.
+The prototype was checked independently four times.
+The first three checks found wrong answers or failures; the fourth found no wrong answer, and one false statement about memory.
+What follows is the fourth form.
 
 Marks: **[M]** measured on the fourth form, **[M3]** measured on the third, **[M-]** measured on an older form and not repeated, **[C]** calculated or read from the code.
 The fourth form differs from the third only in the keys of very large numbers, of times with an offset and of signaling NaNs, in defaults without a key, and in how the cache counts and copies bitmaps.
+
+## What the fourth check found
+
+The prototype was not changed after this check; the ADR was.
+
+| Found [M] | Consequence |
+|---|---|
+| A new random test that shares no code with the earlier ones: 356,598 answers against main in 116 seeds | 0 different, apart from the NaN case below |
+| A cached bitmap that commits shrink keeps its room while its charge drops: 130 KB needed for a charge of 3.7 KB. Through real commits on 300,000 objects, 4.7 MB stayed uncharged | The ADR asks for one copy when the charge drops by more than half; in a trial nothing stayed uncharged. The memory test needs this case |
+| `math.nan` stored twice in a `Unique` field raises today and is accepted by the prototype | Listed under "Changes in behaviour" |
+| The decimal trap `FloatOperation` makes a range with a `Decimal` bound raise on a field of whole numbers | To fix in the implementation |
+| Insert, 7 fields: median factor 3.0, mean factor 4.9 (2.7 to 7.7), with the later checkpoint 3.4 (2.3 to 5.1) | The ADR now says 4 to 5, and 3 to 3.5 |
+| 60 SIGKILLs, 12,785 acknowledged objects | none lost |
+| No logs were kept for the 32 and 64 MB rows of the memory table, nor for 40 of the 160 kills below | Two of these rows were measured again by the check: 89 MB on macOS and 65 MB on Linux, both with a 32 MB cache |
 
 ## What the third check found, and what changed
 
@@ -18,7 +33,7 @@ The fourth form differs from the third only in the keys of very large numbers, o
 | Not found by the check, found while fixing it: a `Decimal` from 2^64 up that **does** equal a `float`, such as `Decimal(10**22)`, had another key than `10**22` and `1e22`, and ranges missed it | The same rule fixes it. The trial fix of the check did not: 467 of 20,520 answers were wrong with it, 0 now |
 | The price table had medians only | Means, throughput and the slowest 1 % are below |
 | Dense bitmaps seemed to need up to 38 % more than charged | The bitmaps did not, see [Memory](#memory); but two other errors were found there, and the formula was 20 MB too low |
-| A signaling NaN was stored, two equal times with different offsets had different keys | Signaling NaN raises `TypeError` as today; such times have one key |
+| A signaling NaN was stored, two equal times with different offsets had different keys | A signaling NaN raises `TypeError`, where a range raises `decimal.InvalidOperation` today; such times have one key |
 | Found while fixing it: a default that is text UTF-8 cannot hold, or a whole number below -2^63, raised the internal error at the first use of the class | Works as today. A default no key can hold, such as a tuple, raises `TypeError`; today the class works until such an object is stored, and raises `TypeError` after the next open [M] |
 
 ## What the second check found, and what changed
@@ -285,6 +300,7 @@ Today's engine misses these limits on this machine too.
   A bitmap merged from several rows kept spare room and needed up to 1.36 times its charge; it is now copied once without it, which costs 1 to 36 µs.
   Lists of OIDs that grow with commits needed up to about twice their charge, in a test where all entries grow side by side; they now count twice.
 - After that, 104 cases (1 to 500,000 OIDs, dense and scattered, loaded, merged and grown, macOS and Linux) needed at most 0.99 times their charge.
+- Shrunk bitmaps were not among them; see the fourth check.
 
 **The whole process with a full cache** [M], 1,000,000 objects with 7 indexed fields, 20 snapshots, peak sampled every 5 ms, growth without `base`.
 The load kept the cache full of dense bitmaps, pushed them out with key lists and small entries, and committed 1,500 changed objects per round.

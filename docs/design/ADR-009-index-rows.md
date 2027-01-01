@@ -12,7 +12,7 @@ Marks: **[M]** measured on the final prototype, or on the form before it, which 
 1. **Accept index rows inside the commit transaction?**
    Memory gets a limit; writes get slower, and more so with each indexed field.
    With 7 indexed fields a typical insert takes about 3 times as long.
-   Many inserts in a row take about 4 times as long on average, because about every 66th waits 20 to 30 ms for a checkpoint; decision 7 brings that to about 3.
+   Many inserts in a row take 4 to 5 times as long on average, because about every 66th waits 20 to 30 ms for a checkpoint; decision 7 brings that to 3 to 3.5.
    Recommendation: yes, if bounded memory matters more than write speed.
 2. **A field becomes `Unique` while old records hold the same value twice.**
    Proposed: open as today, `get()` returns the same object as today, and one log event names the field and the number of duplicates.
@@ -109,8 +109,10 @@ One SQL value stands for all Python values that are equal, whatever their type, 
 - One cache for all stores and snapshots, least recently used out first.
   It holds bitmaps, up to 8 results of ranges and text searches per field, small key lists, and unique keys.
   A commit updates what it changes in there.
-- Each entry is charged an upper bound of the memory its bitmap needs: in 104 cases on macOS and Linux the need was at most 0.99 of the charge [M].
+- Each entry is charged an upper bound of the memory its bitmap needs: for loaded, merged and grown bitmaps the need was at most 0.99 of the charge in 104 cases on macOS and Linux [M].
   A bitmap merged from several rows is copied once, which removes the spare room; lists of OIDs that commits grow in place count twice.
+- A bitmap that a commit shrinks to less than half its charge must be copied once as well.
+  The prototype does not do this yet, and such a bitmap needed up to 35 times its charge; the copy removed the excess in a trial [M].
 - What the charge cannot know is memory that the allocator keeps after entries were pushed out.
   The fixed 60 MB below cover it.
 - The SQLite page cache is 256 KB per connection instead of 2 MB; the views a snapshot keeps count towards the limit; `query_iter()` reads until 1 MB of payload.
@@ -195,6 +197,9 @@ Changed without a new name, for the changelog:
 - **Duplicates under a new `Unique`.**
   Today the key finds nothing after its holder left, until the store is opened again, and a further duplicate can be stored meanwhile.
   New: the next holder is found at once, as on today's snapshots, and the further duplicate raises `UniqueViolationError`.
+- **NaN in a `Unique` field.**
+  Today a second object with the same NaN object, such as `math.nan`, raises `UniqueViolationError` in the same session, while `float("nan")` is accepted.
+  New: both are accepted, because NaN equals nothing.
 - **A commit can raise earlier:** `SchemaMismatchError` or `MixedTemporalIndexError`, because the rows of its class must exist.
 - **Log events:** `unique_index_has_duplicates`, `index_build_failed` and `index_rows_rebuilt` are new, `index_cache_discarded` ends.
 - **Five wrong behaviours of today's engine end**; they are listed in the [spike](SPIKE-index-rows.md#defects-in-todays-engine) and can be fixed without this ADR.
@@ -240,5 +245,6 @@ ADR-004 point 3 ("In-memory first") then describes the memory backend only.
 ## Not built or not tested
 
 - Decided here but not built: snapshot views under the limit, the CRC in the rows, `reindex()`, and the ownership checks around a build.
+- To fix in the implementation: with the decimal trap `FloatOperation` switched on, a range with a `Decimal` bound on a field of whole numbers raises; today it works [M].
 - Not tested: power loss, a really full disk (a page limit stood in for it), `durability="commit"`, x86, network volumes, Windows, free-threaded Python, and a build of many gigabytes.
 - Followers with a SQLite replica write no rows while they catch up, so every `sync()` rebuilds them [C].
