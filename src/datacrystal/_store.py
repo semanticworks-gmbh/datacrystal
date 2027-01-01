@@ -55,6 +55,7 @@ from datacrystal._entity import (
 from datacrystal._errors import (
     ConflictError,
     ConsumerDetachedWarning,
+    CorruptRecordError,
     DanglingDeleteWarning,
     DanglingRefError,
     DataCrystalError,
@@ -1253,6 +1254,8 @@ class Store:
             cid = self._cid_for(ti, out.new_types)
             values = [getattr(obj, name) for name in ti.field_names]
             blob_positions = self._blob_positions(ti)
+            for position in blob_positions:
+                self._refuse_blob_of_another_store(values[position])
             payload = encode_payload(
                 values, self._oid_for_encode,
                 blob_positions=blob_positions,
@@ -1261,6 +1264,21 @@ class Store:
             out.records.append((oid, cid, payload))
             _note_streamed_swaps(obj, ti, values, blob_positions, payload, out.blob_swaps)
         return out
+
+    def _refuse_blob_of_another_store(self, value: object) -> None:
+        """Raise ``ValueError`` for a handle whose blob this store does not hold (ADR-007).
+
+        Only the descriptor is written, and OIDs are per store: here it would name other bytes.
+        A handle kept across a reopen of the same store finds its own blob and passes.
+        """
+        if not isinstance(value, BlobHandle) or value._is_bound_to(self):
+            return
+        stored = self._backend.load_blob(value.blob_oid)
+        if stored is None or stored.hash != value.hash:
+            raise ValueError(
+                "this dc.BlobHandle belongs to another store, and this store does not hold "
+                "its blob; to copy the blob, assign handle.bytes()"
+            )
 
     def _sink_blob(self, value: object, *, out: _EncodedBatch) -> tuple[int, int, bytes]:
         """Allocate a blob OID for a ``dc.Blob`` field value and queue its bytes (ADR-007 / #82).
@@ -1968,8 +1986,8 @@ class Store:
         Return an ``io.BufferedReader`` whose range reads pull only the spanned bytes. The stream
         rides a private snapshot view (ADR-002): readable from another thread; close it. The call
         is owner-confined (it reads the live ``entity``); the stream is not.
-        Raises ``QueryError``, ``TypeError`` (not a Blob), ``ValueError`` (``None`` or uncommitted
-        ``BlobSource``).
+        Raises ``QueryError``, ``TypeError`` (not a Blob), ``ValueError`` (``None``, an uncommitted
+        ``BlobSource`` or a handle of another store).
         """
         self._enter()
         ti = type_info(entity)
@@ -1989,6 +2007,7 @@ class Store:
                 oid = oid_of(entity)
                 if oid is not None:
                     self._blob_read_gate(oid)
+            self._refuse_blob_of_another_store(value)
             view = self._backend.read_view()
             return view.open_blob_stream(value.blob_oid, on_close=view.close)
         if isinstance(value, (bytes, bytearray)):
@@ -2856,11 +2875,12 @@ class Store:
             "the current principal — its blobs are fenced with it (ADR-008 W4-3)"
         )
 
-    def _load_blob_bytes(self, blob_oid: int) -> bytes:
-        """Fetch one whole blob value for a :class:`~datacrystal.Blob` handle
-        (ADR-007). Re-asserts the ADR-001 owner-thread contract before any I/O —
-        the same confinement the live read path enforces — then returns the raw
-        bytes (the backend has already CRC-checked them).
+    def _load_blob_bytes(self, blob_oid: int, digest: bytes) -> bytes:
+        """Fetch one whole blob value for a :class:`~datacrystal.BlobHandle` (ADR-007).
+
+        Owner-confined like every live read (ADR-001).
+        The backend has checked the CRC; ``digest`` is the descriptor's, which a record that names
+        another store's blob does not share with the row.
         """
         self._guard()
         stored = self._committed().load_blob(blob_oid)
@@ -2869,6 +2889,11 @@ class Store:
                 f"no blob for oid {blob_oid} in the store — deleted (v0.x "
                 "deletes are unchecked, ADR-003) or never committed; the blob "
                 "reference you followed is stale"
+            )
+        if stored.hash != digest:
+            raise CorruptRecordError(
+                f"the record names a blob that is not the one stored under oid {blob_oid}: "
+                "a handle of another store was committed here by datacrystal up to 0.10.0"
             )
         return stored.data
 

@@ -43,6 +43,7 @@ The script replaces the blob at the end, so a second run reads the 10,000 zero b
 - A `dc.Blob` field keeps a 48-byte descriptor (`blob_oid`, size, sha256) in the record, and the bytes go to a sibling `blobs` table in the same commit transaction.
   A crash leaves the record and its blob both present or both absent, and `query`, `count` and `pluck` never touch the bytes.
 - A blob is immutable: reassigning the field writes a new blob under a new OID.
+- To copy a blob into another store, assign `handle.bytes()`; the handle itself is refused at the commit, because it only names a blob of its own store.
 - On read the field is a `dc.BlobHandle`; `.size` and `.hash` come from the descriptor without a fetch, `.bytes()` fetches the whole value once and caches it.
 - `store.open_blob(entity, field)` returns an `io.BufferedReader` over a private read view, so you may keep reading it from another thread while the owner commits.
   Close it promptly, because it pins a read transaction; a snapshot has the twin `snapshot.open_blob(view, field)`.

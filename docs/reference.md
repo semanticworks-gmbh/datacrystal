@@ -974,7 +974,7 @@ Everything derives from `dc.DataCrystalError`:
 | `ConflictError` | a federated `/v1/submit` OCC base token no longer matches the coordinator's current payload — the entity moved since it was read (→ HTTP 409; re-read and retry, never last-writer-wins). Carries `.key`, `.expected_base`, `.actual_base` (the conflict envelope) so a client can drive its re-read; `store.committing()` handles the retry for you |
 | `UnregisteredTypeError` | store has records of a class not imported in this process |
 | `NewerStoreError` | store written by a newer format version |
-| `CorruptRecordError` | a record failed its checksum — the file is damaged |
+| `CorruptRecordError` | a record or a blob failed its checksum — the file is damaged; or the record names a blob that is not the one stored under its OID |
 | `QueryError` | malformed condition (two classes mixed, missing parentheses, …) |
 | `MixedTemporalIndexError` | a `SortedIndex` field mixes naive and aware `datetime`s (at the `commit()` that starts the mix; store timestamps timezone-aware), or a range or `order_by` on it meets values without a common order, such as `int` and `str` |
 | `DeletedEntityError` | write/`store()` on a `store.delete()`d instance — it is detached; create a new entity |
@@ -1040,6 +1040,7 @@ for txn in store.committing(retries=5):
 
 - `commit()` raises `OverflowError` for an integer field outside msgpack's signed or unsigned 64-bit range.
 - `commit()` raises `ValueError` when a `dc.BlobSource` declared a size its bytes do not total.
+- `commit()` raises `ValueError` when a `dc.Blob` field holds a `dc.BlobHandle` of another store whose blob this store does not hold; assign `handle.bytes()` to copy it.
 - `commit()` raises `TypeError` when a `dc.Blob` field holds neither `bytes` nor a `dc.BlobSource`, or a field holds a value msgpack cannot encode.
 - `delete()` raises `DataCrystalError` for an instance of a different or closed store, and for the pinned root holder (assign `store.root` instead).
 

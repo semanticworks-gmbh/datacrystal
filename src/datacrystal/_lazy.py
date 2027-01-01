@@ -254,6 +254,10 @@ class BlobHandle:
         """Whether the bytes are currently cached in memory."""
         return self._obj is not None
 
+    def _is_bound_to(self, store: Store) -> bool:
+        """Whether ``store`` is the one whose OIDs this handle uses."""
+        return self._storeref is not None and self._storeref() is store
+
     def bytes(self) -> bytes:
         """Return the whole blob value, reading it from the store on the first call.
 
@@ -277,7 +281,7 @@ class BlobHandle:
                 raise StoreClosedError(
                     "blob handle cannot load: its store is closed or gone"
                 )
-            obj = store._load_blob_bytes(self._oid)
+            obj = store._load_blob_bytes(self._oid, self._hash)
             self._obj = obj
             manager = store._lazyman
             if manager is not None:
