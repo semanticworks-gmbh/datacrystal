@@ -105,7 +105,7 @@ One SQL value stands for all Python values that are equal, whatever their type, 
   The prototype does not do this yet; the fourth check below has the numbers.
 - What the charge cannot know is memory that the allocator keeps after entries were pushed out.
   The fixed 60 MB below cover it.
-- The SQLite page cache is 256 KB per connection instead of 2 MB; the views a snapshot keeps count towards the limit; `query_iter()` reads until 1 MB of payload (the branch that fixes [today's defects](#defects-in-todays-engine) uses 8 MiB).
+- The SQLite page cache is 256 KB per connection instead of 2 MB; the views a snapshot keeps count towards the limit; `query_iter()` reads until 1 MB of payload (main uses 8 MiB since #244).
 
 ```text
 memory limit = base + cache + 1 MB x open stores + 0.5 MB x open snapshots + 60 MB + your own work
@@ -170,7 +170,7 @@ The prototype was not changed after this check; the design was.
 | A cached bitmap that commits shrink keeps its room while its charge drops: 130 KB needed for a charge of 3.7 KB. Through real commits on 300,000 objects, 4.7 MB stayed uncharged | The design asks for one copy when the charge drops by more than half; in a trial nothing stayed uncharged. The memory test needs this case |
 | `math.nan` stored twice in a `Unique` field raises today and is accepted by the prototype | Listed under "Changes in behaviour" |
 | The decimal trap `FloatOperation` makes a range with a `Decimal` bound raise on a field of whole numbers | To fix in the implementation |
-| Insert, 7 fields: median factor 3.0, mean factor 4.9 (2.7 to 7.7), with the later checkpoint 3.4 (2.3 to 5.1) | The ADR says about 4, from the six calm rounds below |
+| Insert, 7 fields: median factor 3.0, mean factor 4.9 (2.7 to 7.7), with the later checkpoint 3.4 (2.3 to 5.1) | The ADR says 4 to 5: 4.2 in the six calm rounds below, 4.9 here, 5.4 in a later run |
 | 60 SIGKILLs, 12,785 acknowledged objects | none lost |
 | No logs were kept for the 32 and 64 MB rows of the memory table, nor for 40 of the 160 kills below | Two of these rows were measured again by the check: 89 MB on macOS and 65 MB on Linux, both with a 32 MB cache |
 
@@ -258,14 +258,31 @@ The store had 4 indexed fields.
 - After each step of the prototype the rows equalled the records.
 - **The exception:** the prototype stored a number and a text in one `SortedIndex` field.
   0.10.0 and main then raised `MixedTemporalIndexError` for every read of that class, also for `get()`.
-  They do the same after main itself stored such a mix, and the prototype opened that store and worked.
-- A store must never be open in two versions at the same time; the lock is there for that, and this run did not test it.
+  They do the same after main itself stored such a mix, as soon as they have to build the index again; until then 0.10.0 answers from `index.cache`, and only its snapshots raise.
+  The prototype opened that store and worked, and so does main since #244.
+  Dates beside text, and `date` beside `datetime`, behave the same.
+- Two versions cannot hold a store at the same time: 0.10.0, main and the prototype refused each other with `StoreLockedError` in all six orders.
+
+**A second, independent run** [M], load 3 to 6, also with main after #244:
+
+- 24 random histories of 9 steps, over 8 indexed fields with `None`, NaN, `Decimal`, numbers beyond 64 bits and times with offsets.
+  Each step ran on a control store with a released or main version only.
+  In all 216 steps the records, and in 215 the answers, were equal.
+  The one difference is a fault of 0.10.0 with NaN in its own `index.cache`; it also happens without the prototype.
+- 1,000,000 objects, 7 indexed fields: first build 11.6 s, open with valid rows 16 to 17 ms, rebuild after one commit by 0.10.0 12.1 s.
+  First `get()` after a kill: 7.3 s and a process of 1,350 MB on main, below 1 ms and 40 MB on the prototype.
+- Three rounds of 3,000 inserts: mean 128 µs on main (one round 1,068) against 676 to 717 µs; with 4,000 pages 441 to 548 µs.
+  The slowest 1 % started at 0.2 to 0.3, 15 and 1.1 to 1.5 ms.
+- `==` on a value that 143,000 objects share took 0.02 ms on main and 8 ms at the first use on the prototype, then 0.03 ms; with 2,000 objects 0.006 and 0.5 ms.
+- **Damage by hand:** without all index tables, without `ix_fields` or with a wrong stamp, the rows were rebuilt.
+  Without only `ix_post` or only `ix_unique`, the prototype did not open the store (`OperationalError`); to fix in the implementation.
+  Rows deleted while the stamp stayed gave wrong answers without an error, and a checksum per row would not notice that either.
 
 ## Defects in today's engine
 
-Each can be fixed without the ADR; four are fixed on a branch of their own.
+Each can be fixed without the ADR; four are fixed on main by #244, after the prototype was built.
 The fifth, duplicates found as `None`, still happens there [M].
-On that branch a field that mixes numbers and text behaves as the design wants: the commit succeeds, and only a range or an ordering on that field raises [C].
+Since #244 a field that mixes numbers and text behaves as the design wants: the commit succeeds, and only a range or an ordering on that field raises [M].
 
 - **Changed default:** after the default of an added indexed field changed in the code, the sidecar still answers with the old one: `count(grade == "A")` gave 6 while the loaded objects said `"B"`.
 - **Uncommitted reads:** while an `AsyncStore` commit runs, `pluck()` returns values that are not committed, and keeps doing so until a failed write is rolled back.

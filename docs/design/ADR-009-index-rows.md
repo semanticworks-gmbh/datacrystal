@@ -1,33 +1,32 @@
 # ADR-009: Indexes live as rows in the store file
 
 Status: **Proposed**, 2027-01-01, tested on a prototype; evidence and details are in [SPIKE-index-rows.md](SPIKE-index-rows.md).
-Recommendation: accept, if a memory limit is worth slower writes: with 7 indexed fields an insert takes about 4 times as long.
+Recommendation: accept, if a memory limit is worth slower writes: with 7 indexed fields an insert takes 4 to 5 times as long on average.
 
 ## Decision
 
 - Index entries become rows in the same SQLite file, `data.sqlite`, written in the same transaction as the objects.
 - Records do not change: no new record format, no wide records, no migration of data.
-- The index rows are throw-away: if they are missing or do not fit, they are rebuilt from the records.
+- The index rows are throw-away: if their stamp does not match the last commit, they are rebuilt from the records.
 - A query loads only the index keys it needs into a cache, and the least recently used leave first.
 - One number limits that cache for the whole process, 64 MB by default; it does not limit the objects your application holds.
-- Version 0.10.0 still opens the store and gives right answers.
+- Version 0.10.0 still opens the store and answers as before, with one exception below.
 
 ## Why
 
 Today all indexes live in Python memory and have no limit: about 1.5 GB for 1,000,000 objects with 8 indexed fields.
-With many stores on one machine, this is what fills the memory.
 
 ## What changes for a user
 
-- **First open after the upgrade** builds the rows once and blocks meanwhile: 4 to 50 seconds for 1,000,000 objects, 88 on a busy disk.
-  Later opens take about 20 ms.
-- **The cache** is set with `Store.open(cache=dc.Cache(max_bytes=...))`; nothing else is new in the API.
+- **First open after the upgrade** builds the rows once and blocks meanwhile: 4 to 50 seconds for 1,000,000 objects, once 88 on a busy disk; later opens take about 20 ms.
+- **The cache** will be set with `Store.open(cache=dc.Cache(max_bytes=...))`; nothing else is new in the API.
 - **Going back to 0.10.0:** it ignores the index rows and builds its own index in memory, as today.
   If it only reads, the rows stay valid.
-  If it writes, the next open with the new version notices that and rebuilds them, which takes as long as the first build: 6 seconds for 1,000,000 objects with 4 indexed fields.
-  One exception: if a `SortedIndex` field holds both numbers and text, 0.10.0 raises for that class, as it does with its own stores.
+  If it writes, the next open with the new version notices that and rebuilds them, which takes as long as the first build: 12 seconds for 1,000,000 objects with 7 indexed fields.
+  One exception: if a `SortedIndex` field holds values that have no common order, such as numbers and text, 0.10.0 raises on every read of that class, even `get()`.
+  The new version accepts such a commit; 0.10.0 stores it too, but raises `TypeError`.
 - **Faster:** narrow ranges, `startswith()`, the first query on a new snapshot, and the start after a crash.
-- **Slower:** all writes, a new range that matches much of a field, sorting a large result (up to 5 times), and `get()` (22 instead of 17 µs).
+- **Slower:** all writes, a new range that matches much of a field, sorting a large result (up to 5 times), `get()` (22 instead of 17 µs), and `==` on a frequent value that is not in the cache (8 ms instead of 0.02).
 - Small changes in edge cases are [listed in the spike](SPIKE-index-rows.md#changes-in-behaviour).
 
 ## Price
@@ -36,7 +35,9 @@ Measured with 1,000,000 objects and 7 indexed fields; fewer indexed fields cost 
 
 | Operation | Today | Index rows |
 |---|---|---|
+| process memory after the first query | 1,350 MB | 40 MB |
 | insert, one per commit, mean | 0.14 ms | 0.59 ms |
+| the slowest 1 % of inserts take at least | 0.4 ms | 22 ms |
 | update of one indexed field, mean | 0.20 ms | 0.33 ms |
 | import, 5,000 per commit, per object | 0.02 ms | 0.06 ms |
 | new range that matches half of a field | 95 ms | 307 ms |
@@ -47,9 +48,8 @@ Measured with 1,000,000 objects and 7 indexed fields; fewer indexed fields cost 
 
 ## What stays the same
 
-- Query answers: on the final prototype, random comparisons with today's engine found no wrong answer.
-- Blobs, full-text search, parquet mirrors, the delta log and the memory backend.
-- One writer per store, and one commit path.
+- Query answers: random comparisons of the last prototype with today's engine found no wrong answer.
+- Blobs, full-text search, parquet mirrors, the delta log, the memory backend, and one writer per store.
 
 ## Rejected
 
@@ -61,18 +61,19 @@ Measured with 1,000,000 objects and 7 indexed fields; fewer indexed fields cost 
 ## Decided here
 
 - A field becomes `Unique` while old records share a value: the store opens as today and logs a warning.
-- Rows are built at `Store.open`, not at the first query.
 - Unusual `Decimal` values and mixed types in one field are stored, not refused.
-- Defects found in today's engine are fixed first, in their own pull requests.
-- No public `reindex()` or index check: the engine repairs the rows itself.
+- No public `reindex()` or index check: a single lost row is not noticed, and a release that fixes such a bug rebuilds all rows once.
 
-## Open decisions
+## Before a release
+
+- A follower with its own SQLite file would rebuild all rows at every `sync()`; this must be solved first.
+- Not built yet: the `cache` argument, checksums in the rows, and the limit for what snapshots keep; power loss is not tested.
+
+## Open decisions (recommendation for both: yes)
 
 1. **Do we accept slower writes for a memory limit?**
-   Recommendation: yes.
 2. **Does SQLite copy its write-ahead log into the file every 4,000 pages instead of 1,000?**
-   Recommendation: yes.
-   An insert gets 12 % (Linux) to 30 % (macOS) faster on average, for 17 instead of 4 MB of log per open store.
+   An insert gets 12 % (Linux) to 30 % (macOS) faster on average, and the slowest 1 % take at least 2 instead of 22 ms, for 17 instead of 4 MB of log per open store.
    With the default `durability="interval"`, a power loss can then take up to 4 times as many of the last commits if a class has no index; with 7 indexed fields about as many as today.
 
 If accepted, invariants 4 and 11, ADR-002 and ADR-005 change as [worded in the spike](SPIKE-index-rows.md#amendments).
