@@ -7,6 +7,8 @@ whose index markers no longer match the live class (never authoritative).
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import os
 import shutil
 from collections.abc import Callable, Iterable
@@ -43,6 +45,7 @@ F = dc.fields(Rock)
 DF = dc.fields(Find)
 TIMEZONES = {"naive": None, "aware": UTC}
 KINDS = pytest.mark.parametrize("kind", ["naive", "aware"])
+DEFAULT_SPELLINGS = pytest.mark.parametrize("spelling", ["default", "default_factory"])
 
 
 def _names(rocks: Iterable[Rock]) -> list[str]:
@@ -62,6 +65,25 @@ def _pebble(color: object) -> type:
         "color": None,
     }
     return dc.entity(type("Pebble", (), namespace))
+
+
+def _graded_pebble(grade: str, spelling: str) -> type:
+    """(Re)define the 'Pebble' entity with an indexed grade whose default is spelled that way."""
+    by_factory = dataclasses.field(default_factory=functools.partial(str, grade))
+    namespace: dict = {
+        "__module__": __name__,
+        "__qualname__": "Pebble",
+        "__annotations__": {
+            "name": Annotated[str, dc.Unique], "grade": Annotated[str, dc.Index]},
+        "grade": grade if spelling == "default" else by_factory,
+    }
+    return dc.entity(type("Pebble", (), namespace))
+
+
+def _count_of_grade(path: Path, pebble: type, grade: str) -> int:
+    """Return how many pebbles of that grade a session counts; closing it caches the index."""
+    with dc.Store.open(path) as store:
+        return store.count(dc.fields(pebble).grade == grade)
 
 
 def _counting_build_class_indexes(calls: list[int]) -> Callable[..., object]:
@@ -316,6 +338,57 @@ def test_cache_is_refused_when_the_index_markers_changed(tmp_path: Path) -> None
 
     assert not query_plan.indexed
     reopened.close()
+
+
+@pytest.fixture
+def cabinet_of_an_ungraded_pebble(tmp_path: Path) -> Path:
+    """Return a closed cabinet with one pebble stored before the class had a grade."""
+    path = tmp_path / "cabinet"
+    pebble = _pebble(str | None)
+    with dc.Store.open(path) as store:
+        store.store(pebble(name="p1"))
+        store.commit()
+    return path
+
+
+@DEFAULT_SPELLINGS
+def test_cache_does_not_answer_with_a_default_the_code_replaced(
+    cabinet_of_an_ungraded_pebble: Path, spelling: str
+) -> None:
+    """Given an index cached while the added grade of an old pebble defaulted to "raw"
+    When the code changes that default to "checked" and a new session counts both grades
+    Then the pebble counts as checked, as a loaded one shows, and no longer as raw
+    """
+    _count_of_grade(cabinet_of_an_ungraded_pebble, _graded_pebble("raw", spelling), "raw")
+    changed = _graded_pebble("checked", spelling)
+
+    checked = _count_of_grade(cabinet_of_an_ungraded_pebble, changed, "checked")
+    raw = _count_of_grade(cabinet_of_an_ungraded_pebble, changed, "raw")
+
+    assert checked == 1
+    assert raw == 0
+
+
+@DEFAULT_SPELLINGS
+def test_cache_is_kept_while_the_default_is_unchanged(
+    cabinet_of_an_ungraded_pebble: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spelling: str,
+) -> None:
+    """Given an index cached twice while the added grade of an old pebble has one default
+    When a third session counts that grade
+    Then no class index is built again
+    """
+    pebble = _graded_pebble("raw", spelling)
+    _count_of_grade(cabinet_of_an_ungraded_pebble, pebble, "raw")
+    built: list[int] = []
+    monkeypatch.setattr(_idx, "build_class_indexes", _counting_build_class_indexes(built))
+    _count_of_grade(cabinet_of_an_ungraded_pebble, pebble, "raw")
+
+    counted = _count_of_grade(cabinet_of_an_ungraded_pebble, pebble, "raw")
+
+    assert counted == 1
+    assert built == []
 
 
 def test_closing_a_store_writes_the_index_cache(tmp_path: Path) -> None:

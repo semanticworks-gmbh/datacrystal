@@ -131,3 +131,15 @@ A CRC32 in front of the document finds that, so point 4 ("a corrupt cache is alw
 A watermark alone does not tell two timelines apart: after a store went back, other commits reach the same TID.
 The writer therefore deletes a cache at another watermark when it opens the store, and any cache when it opens with `cache_index=False`, and syncs the deletion.
 **Limit:** a store that went back to the watermark of its cache, but with other commits, cannot be told apart; restoring one whole directory never does that.
+
+## Amendment (2026-12-31): the filled defaults are part of the index config
+
+An index holds a default of the code for every record that lacks the field, so a changed default makes the cache stale at an unchanged watermark.
+The cache therefore records the filled values of each class, and a load compares them with what the code fills now.
+Values are compared, not code, so a changed `default_factory` is found as well.
+**Cost:** a factory that gives another value on each call never matches, so its class rebuilds at every open.
+
+## Amendment (2026-12-31): an index that cannot take in a commit is dropped
+
+P1 refuses the values an index cannot hold as a key.
+If the fold in P3 raises all the same, every built index and every cached blob is dropped, never just left half folded: the next use builds from the records, and no wrong index reaches the cache.

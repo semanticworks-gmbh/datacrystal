@@ -551,7 +551,7 @@ def test_a_decimal_nan_already_on_disk_is_refused_when_its_field_becomes_a_sorte
     store_factory: StoreFactory,
 ) -> None:
     """Given a stored Decimal NaN in a field that was unindexed when it was written
-    When the field is redeclared a SortedIndex and queried after reopen
+    When the field is redeclared a SortedIndex and ordered by after reopen
     Then the query raises ValueError saying a SortedIndex cannot hold Decimal NaN
     """
     unindexed = _evolving_appraisal(Decimal | None)
@@ -563,7 +563,7 @@ def test_a_decimal_nan_already_on_disk_is_refused_when_its_field_becomes_a_sorte
     reopened = store_factory()
 
     with pytest.raises(ValueError, match=r"carats is a SortedIndex field and cannot hold Decimal NaN"):
-        reopened.query(indexed)
+        reopened.query(indexed, order_by="carats")
     reopened.close()
 
 

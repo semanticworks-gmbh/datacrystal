@@ -47,7 +47,7 @@ def _stock_six_specimens(store: dc.Store) -> None:
 
 def _reload(ci: ClassIndexes) -> ClassIndexes | None:
     blob = msgspec.msgpack.decode(msgspec.msgpack.encode(ci.dump()))
-    return ClassIndexes.load(blob, type_info(Specimen))
+    return ClassIndexes.load(blob, type_info(Specimen), [])
 
 
 @pytest.fixture

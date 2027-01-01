@@ -6,6 +6,7 @@ the seam, both sides must behave identically (KICKOFF test strategy).
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from dataclasses import field
 from pathlib import Path
@@ -58,6 +59,34 @@ class DevStoreOpener(Protocol):
         principal: Principal | None = None,
     ) -> dc.Store:
         """Open the store with these flags."""
+
+
+class _DroppedIndexes(logging.Handler):
+    """Collects the errors for which a store dropped its indexes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.errors: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        """Keep the error of an ``indexes_dropped`` record."""
+        if record.getMessage() == "indexes_dropped":
+            self.errors.append(vars(record)["error"])
+
+
+@pytest.fixture(autouse=True)
+def _no_index_is_dropped(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail a test in which an index could not take in a commit.
+
+    The rebuild gives the right answers, so a bug there would only show as a slow query.
+    A test that makes an index fail does so through the ``failing_index`` fixture.
+    """
+    dropped = _DroppedIndexes()
+    logger = logging.getLogger("datacrystal._store")
+    logger.addHandler(dropped)
+    yield
+    logger.removeHandler(dropped)
+    assert "failing_index" in request.fixturenames or not dropped.errors
 
 
 @pytest.fixture(params=["memory", "sqlite"])

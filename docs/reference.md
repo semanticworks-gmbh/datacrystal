@@ -47,6 +47,7 @@ store.close()                                  # or: with dc.Store.open(...) as 
 - Secondary indexes are rebuildable derived data, built lazily on first use with a one-time O(extent) scan of that class's records (the same is true of the `incoming()` reverse index).
 - `cache_index=True` (**on by default**, [ADR-005](design/ADR-005-index-cache.md)) **persists the built indexes to a watermark-stamped sidecar and loads them at boot instead of rescanning** — so a warm reopen of a large store skips that O(extent) first-query rebuild (measured **~14× faster** on a 6.2M-row store; the sidecar is ~2.5× smaller than a naïve one because a `Unique` field is stored as a flat key→oid map, not per-key bitmaps).
   The cache is **never authoritative** (invariant 11): any watermark or index-marker mismatch, or a stale/corrupt/newer sidecar, silently rebuilds from the records (a checksum finds the corrupt one, and one at another watermark is deleted at open).
+  A changed default of a field that old records lack rebuilds too, a `default_factory` included; a factory that gives another value on each call, such as `datetime.now`, therefore rebuilds at every open.
   Pass `cache_index=False` for a scratch store, or one you never reopen; it deletes an existing sidecar.
   Entity fields, a multivalued one such as `_dc_groups` included, keep their append order after a reopen over the cache; only the index's internal last-values list is rebuilt in postings-key order, which no read exposes.
 - `durability` is a triad. `"commit"` fsyncs every commit (plus `F_FULLFSYNC` on macOS — honest, so a commit costs ~4 ms there); an acked commit survives even power loss. `"interval"` (default) group-commits: fsync happens at WAL checkpoints (with `F_FULLFSYNC` on macOS), so a **process** crash (kill -9) loses nothing, while an OS crash or power loss may lose the commits since the last checkpoint — but never corrupts the file. `"never"` skips fsync entirely: benchmarks and scratch stores only, an OS crash can corrupt it.
@@ -332,6 +333,7 @@ For large binaries (PDFs, scanned invoices, images) mark the field `Annotated[by
   On read the field hydrates to a **`dc.BlobHandle`** (`.size`/`.hash` free from the descriptor; `.bytes()` fetches the whole payload once; streamed via `store.open_blob()`).
   The streamed-write form assigns a `dc.BlobSource(size, open_chunks)` or `dc.blob_from_path(path)`.
   After `commit()` the field on your instance is a `dc.BlobHandle` whichever form you assigned (`bytes`, `bytearray` or a source), the same object `store.get` returns; before the commit it still holds what you assigned.
+  A value assigned while an async commit is being written stays on the instance as assigned, and the next commit stores it.
 - **What it does NOT do.**
   No automatic spill threshold (mark it `dc.Blob` explicitly), no content-addressing/dedup in core (use a `Unique`-hash-field pattern), no in-place mutation (a blob is immutable — reassigning writes a *new* blob OID), no genuinely unbounded stream (the size must be known up front; a single v1 blob caps at SQLite's ~954 MiB cell limit and fails loudly past it; a chunked layout is `[planned — #76]`).
 - **Cost.**
@@ -414,7 +416,7 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   An indexed sort field is ordered **straight from the index** — a `dc.SortedIndex` field (below) is the cheap path; **an un-indexed sort field must decode that field for every match first**, the same O(matches) scan a non-indexed predicate already pays, so it cannot beat the full scan.
   Mark a field `dc.SortedIndex` if you page by it often.
   (Multi-valued/list fields can't be a sort key.)
-- **`store.query_iter(target)`** streams matching entities **chunk by chunk** for bounded memory — walk millions of matches without materializing the whole list (`query()`'s eager complement; `count()`/`pluck()` stay the decode-level options).
+- **`store.query_iter(target)`** streams matching entities **chunk by chunk** for bounded memory (up to 8,192 entities a chunk, fewer once their records pass 8 MiB; eagerly referenced entities are not counted) — walk millions of matches without materializing the whole list (`query()`'s eager complement; `count()`/`pluck()` stay the decode-level options).
   It reads committed state at iteration time and re-checks the owner thread on every pull, so a foreign thread or a closed store stops it mid-stream.
 - **`store.explain(target)`** (also on snapshots) returns the deterministic `dc.QueryPlan`: which part answers from bitmaps, what evaluates as Python residual, and over how many candidates — `query()` hydrates at most `plan.candidates`.
   There are exactly **two planning rules and never an optimizer** (`==`/`.in_()` on indexed fields → bitmaps; the rest → residual); when a question needs a real query planner, hand `mirror.table(...)` to DuckDB — that tier owns clever.
@@ -428,7 +430,12 @@ Query semantics (the *theory* — planner, residual, candidate set — is in [ex
   This is a *third* deterministic planning rule, not an optimizer — `explain()` still shows exactly what answers from the index and what falls to a residual.
   On real data a range query drops from an O(extent) scan to a sorted slice (measured: a 6.2M-row "capacity ≥ 1 MW" went from ~20 s to ~85 ms). `datetime`/`date` are valid `dc.SortedIndex` key types (a timestamp field then answers range, `order_by`, **and** `==`/`.in_()` from the one index).
   Store timestamps **timezone-aware** (`datetime.now(timezone.utc)`); aware values order by their UTC instant, and `None` sorts last as usual.
-  Mixing naive and aware values on one temporal index raises `dc.MixedTemporalIndexError` at `commit()` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work. `Decimal` is a valid key type for `dc.Index`, `dc.Unique` and `dc.SortedIndex` too, and a `Decimal` field compares with `Decimal` and `int` literals (`==`, `>`, `>=`, `<`, `<=`, `.in_()`); equal values with different exponents (`1.5`, `1.50`) are one key.
+  A commit that starts a mix of naive and aware values in one temporal index raises `dc.MixedTemporalIndexError` — before the TID is allocated, so the commit sequence stays gapless — instead of a confusing comparison failure; naive-only and aware-only fields both work, and one commit may change all values from one to the other.
+  A mix that is already stored does not block commits: its objects can be edited and repaired one by one, and until then only a range or an `order_by` on the field raises.
+  Such a mix comes from a field that became a `SortedIndex` later, or from commits before the first read of a class without a `dc.Unique` field: its index is not built yet, so a commit is compared with itself but not with the stored values.
+  Other types that have no order among each other, such as `int` and `str`, are stored: `==`, `count()` and every other read answer, and only a range or an `order_by` on the field raises `dc.MixedTemporalIndexError` while the mix lasts.
+  An indexed field refuses a value that cannot be a key (a dict, a tuple, a nested list, `Decimal("sNaN")`) with a `TypeError` at `commit()`, before the TID is allocated.
+  `Decimal` is a valid key type for `dc.Index`, `dc.Unique` and `dc.SortedIndex` too, and a `Decimal` field compares with `Decimal` and `int` literals (`==`, `>`, `>=`, `<`, `<=`, `.in_()`); equal values with different exponents (`1.5`, `1.50`) are one key.
   A **`float` literal** against a `Decimal` field raises `TypeError` naming the field when the condition is built (a float is inexact: `Decimal("0.1") != 0.1`). `Decimal("NaN")` is not orderable and is rejected in a `dc.SortedIndex` field at `commit()` (`ValueError`, before the TID is allocated).
 - A condition uses fields of **one entity class** — cross-entity joins are `[planned — v1, on Arrow mirrors]`.
 - `query()` and `get()` reflect **committed** state; uncommitted buffered changes are not visible to them. `count()` and `pluck()` read committed state even more strictly: they decode records instead of hydrating entities, so they never see in-memory mutations at all (and never pay entity-construction RAM — that is the point).
@@ -522,6 +529,10 @@ store.close()
 - `await store.commit()` captures **before its first await**, then applies off-loop while the loop keeps serving.
   A task that mutates an entity while a commit is in flight is safe by contract: the write re-dirties the entity and lands in the *next* commit.
   Concurrent `commit()` calls serialize on an internal lock.
+- A read while a commit is in flight answers from the last finished commit, never from rows still being written; once the write is durable, the next read finishes the commit first.
+  Live instances show their buffered edits as always.
+  A delete that is being written counts like a buffered one: deleting again returns `False`, an edit raises `DeletedEntityError`, or is dropped if the instance was loaded after the delete, and `upsert()` of its key inserts a new object.
+  The first such read in a turn of the loop opens a storage view, about 0.1 ms on SQLite.
 - The asyncio doctrine, documented from day one (ADR-001): **a critical section is the code between awaits.**
   Mutate-and-commit with no `await` in between, or wrap the scope in `transaction()`.
   An exception inside `transaction()` commits nothing; the in-memory mutations stay buffered (live objects have no rollback) — handle the exception and decide: fix and commit, or close to discard.
@@ -676,13 +687,15 @@ store.attach(consumer)                          # 2. ride the stream from there
 ```
 
 - `attach()` requires `consumer.watermark == store.last_tid`: deltas are **not retained**, a consumer that is behind (or ahead — a store restored from backup) must rebuild from a snapshot.
+  One attached while an async commit is being written gets that commit's delta too.
+  If that commit becomes durable between the snapshot and `attach()`, which a long bootstrap makes likely, the consumer is one commit behind and `attach()` raises `datacrystal.contract.DeltaGapError`: bootstrap it again from a new snapshot.
   This is by design: sidecars are rebuildable derived data, always.
 - Update ops carry the record's **prior payload**, so index-shaped consumers un-index old values without ever reading the store; `store.delete()` emits **delete tombstones** (`payload` nil, `prior` = the last payload) through the same channel.
 - Every v2 delta carries the **audit stamps** `actor` (the committing principal's uid, `0` = anonymous — see [Actors and principals](#actors-and-principals)) and `at` (int ns, an engine-internal clock; TID stays the only ordering truth).
   Stamps are metadata, never data: derived state and replay digests are stamp-independent by construction.
   **The caveat that makes "pure audit" honest**: with no consumer attached, *nothing records the actor* — deltas are built only while watched and never retained, so where audit matters, attach a `DeltaLog` at store creation; `log.replay()` then answers "who changed what, when" from watermark 0.
 - A consumer that raises is **detached** with a `ConsumerDetachedWarning` — the commit stays durable, the store stays healthy, the sidecar rebuilds and re-attaches.
-  Under `-W error` the warning raises out of `commit()` after the commit is durable, and consumers later in the attach order miss that delta.
+  Under `-W error` the warning raises out of that commit's `commit()` after it is durable, and consumers later in the attach order miss that delta.
 - Writing a consumer?
   Implement the `dc.DeltaConsumer` protocol (a `watermark` property plus `apply(delta)`); `store.attach(consumer)` then rides it on the stream. `datacrystal.testing.check_delta_consumer(factory, content=...)` certifies an implementation against every contract obligation (idempotency, ordering, gap/version refusal, prior-based un-indexing); `datacrystal.testing.CountingConsumer` is the minimal reference implementation, `datacrystal/contract/applier.py` the normative one.
 
@@ -902,12 +915,13 @@ The library logs through the standard library under the logger `datacrystal`, on
 `import datacrystal` adds one `NullHandler` to `datacrystal` and nothing else: no level, formatter, handler or `basicConfig` on any other logger.
 Each record's message is a fixed snake_case event in the past tense and its data sits in `extra=` fields.
 No record carries an entity field value, a secret, an identifier or a path.
-The commit path (capture, backend write, flip and delivery) logs nothing, and a follower's read-your-writes pull after its own commit is not a resync event.
+The commit path (capture, backend write, flip and delivery) logs only `indexes_dropped`, and a follower's read-your-writes pull after its own commit is not a resync event.
 A warning class is for a caller's mistake and a record for an operational event, so no event is both; `ConsumerDetachedWarning` has no record.
 
 | Event | Logger | Level | Fields | Logged when |
 |---|---|---|---|---|
 | `index_cache_discarded` | `datacrystal._index_cache` | INFO | `reason` (`watermark_mismatch`), `cached_watermark`, `store_watermark` | `Store.open` finds an index cache stamped at another watermark than the store; the indexes rebuild on first use (ADR-005) |
+| `indexes_dropped` | `datacrystal._store` | WARNING | `error` (the exception's class name) | the built indexes could not take in a durable commit; they are dropped and rebuild on first use, and the commit succeeds |
 | `records_migrated` | `datacrystal._store` | INFO | `type_name`, `count` | `Store.migrate()` rewrote `count` records of `type_name`; once per type, none when nothing was stale |
 | `stale_lease_reclaimed` | `datacrystal._storage.lock` | WARNING | `reason` (`holder_process_gone`; `ttl_expired` for a holder on datacrystal up to 0.10.0) | `Store.open` took over a store whose last owner ended without closing it |
 | `fts_sidecar_rebuilt` | `datacrystal.fts` | INFO | `documents`, `watermark` | `FullTextIndex.bootstrap()` built the sidecar from a snapshot |
@@ -962,7 +976,7 @@ Everything derives from `dc.DataCrystalError`:
 | `NewerStoreError` | store written by a newer format version |
 | `CorruptRecordError` | a record or a blob failed its checksum — the file is damaged; or the record names a blob that is not the one stored under its OID |
 | `QueryError` | malformed condition (two classes mixed, missing parentheses, …) |
-| `MixedTemporalIndexError` | a `datetime`/`date` `SortedIndex` field mixed naive and aware values — store timestamps timezone-aware |
+| `MixedTemporalIndexError` | a `SortedIndex` field mixes naive and aware `datetime`s (at the `commit()` that starts the mix; store timestamps timezone-aware), or a range or `order_by` on it meets values without a common order, such as `int` and `str` |
 | `DeletedEntityError` | write/`store()` on a `store.delete()`d instance — it is detached; create a new entity |
 | `DanglingRefError` | a reference to a deleted (or never-existing) record was followed (see [Deleting](#deleting)) |
 
@@ -1057,7 +1071,7 @@ On a `protected=True` class the natural-key lookup is unfenced by design (ADR-00
 - On a `protected=True` class the candidates are intersected with the principal's readable OIDs before any window, order or hydration (ADR-008 R12), so a denied row never reaches the result.
 - `pluck(C, "name")` returns values and `pluck(cond, "a", "b")` tuples; references come back as `Ref` tokens for `get_many`.
   It windows like `query`, and the sort field need not be projected. `pluck(C, "_dc_owner")` stays legal because it reveals labels only of rows the caller can read.
-- `query_iter` yields the identical committed result set one chunk at a time with bounded memory, hydrating exactly as `query()` does, and reads committed state at iteration time.
+- `query_iter` yields the identical committed result set one chunk at a time with bounded memory, hydrating exactly as `query()` does, and reads committed state at iteration time: an entity whose deletion was committed before its chunk loads is left out.
   The owner guard is re-asserted on every pull, so a foreign thread or closed store stops the stream.
   The session principal is captured at call time, so a stream opened inside `acting_as(agent)` keeps `agent`'s view after the scope exits.
 

@@ -362,7 +362,7 @@ def test_multivalued_order_field_rejected(items_store: dc.Store) -> None:
 
 
 class _CountingPostings(dict):
-    """A postings map that counts ``__getitem__``, the distinct keys the order_by walk touches.
+    """A postings map that counts its lookups, the distinct keys the order_by walk touches.
 
     Proves the #66 short-circuit visits O(offset+limit) keys, not O(extent).
     """
@@ -374,6 +374,10 @@ class _CountingPostings(dict):
     def __getitem__(self, key: object) -> object:
         self.gets += 1
         return super().__getitem__(key)
+
+    def get(self, key: object, default: object = None) -> object:
+        self.gets += 1
+        return super().get(key, default)
 
 
 @pytest.fixture

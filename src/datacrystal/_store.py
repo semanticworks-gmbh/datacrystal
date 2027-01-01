@@ -84,6 +84,7 @@ from datacrystal._indexes import (
     IndexManager,
     QueryPlan,
     explain_plan,
+    harvest_ref_oids,
     plan,
     readable_bitmap,
     windowed_index_order,
@@ -125,6 +126,7 @@ from datacrystal._state import STATE_CLEAN, STATE_DELETED, STATE_DIRTY, STATE_NE
 from datacrystal._storage.protocol import (
     CommitBatch,
     StorageBackend,
+    StorageReadView,
     StoredBlob,
     StoredRecord,
     StreamedBlob,
@@ -158,6 +160,26 @@ class _Birth(NamedTuple):
     container_oid: int | None  # the persisted container it inherits from, None for R6 defaults
 
 
+class _InFlight:
+    """An async commit between P1 and P3, while the loop runs other tasks."""
+
+    __slots__ = ("applied", "at_turn_end", "capture", "deleted", "view")
+
+    def __init__(self, capture: _Capture, applied: Future[None],
+                 at_turn_end: Callable[[Callable[[], object]], object]) -> None:
+        self.capture = capture
+        self.applied = applied
+        self.at_turn_end = at_turn_end  # the loop's call_soon
+        self.deleted = frozenset(oid for oid, _, _ in capture.deletes)
+        self.view: StorageReadView | None = None  # the state before the commit, while a task reads
+
+    def unpin(self) -> None:
+        """Close the pinned view; the next read pins again."""
+        view, self.view = self.view, None
+        if view is not None:
+            view.close()
+
+
 type _IndexEntries = list[tuple[int, TypeInfo, dict[str, Any]]]
 type _RefEntries = list[tuple[int, set[int]]]  # (referrer oid, {target oids}) — #20
 
@@ -181,6 +203,29 @@ class _Root:
     value: Any = None
 
 
+class _BlobSwap(NamedTuple):
+    """One raw blob value that a commit wrote, to be swapped for a readable handle in P3."""
+
+    obj: Any
+    field: str
+    written: object
+    blob_oid: int
+    size: int
+    digest: bytes
+
+    def is_outdated(self) -> bool:
+        """Report whether a task has assigned the field again since P1, for the next commit.
+
+        A ``bytearray`` can be changed in place and assigned again, so on a dirty object its bytes
+        are compared with those the commit wrote.
+        """
+        return getattr(self.obj, self.field) is not self.written or (
+            isinstance(self.written, bytearray)
+            and state_of(self.obj) == STATE_DIRTY
+            and hashlib.sha256(self.written).digest() != self.digest
+        )
+
+
 class _EncodedBatch:
     """What P1's encode step collects: record payloads, new type rows and out-of-line blobs."""
 
@@ -195,44 +240,50 @@ class _EncodedBatch:
         # Streamed blobs (ADR-007 §4): (oid, size, hash, open_chunks) — the bytes are NOT
         # resident; they fill a zeroblob cell in P2.
         self.stream_data: list[tuple[int, int, bytes, Callable[[], Iterable[bytes]]]] = []
-        # (obj, field, blob_oid, size, hash) — applied in P3 after durability.
-        self.blob_swaps: list[tuple[Any, str, int, int, bytes]] = []
+        self.blob_swaps: list[_BlobSwap] = []  # applied in P3 after durability
 
 
 class _Capture:
     """Everything P1 hands to P2/P3 — and enough to compensate a failed P2."""
 
     __slots__ = (
+        "actor",
+        "at",
         "batch",
         "births",
         "blob_swaps",
         "deletes",
         "delta",
+        "failure",
         "flipped",
         "index_entries",
         "ref_entries",
+        "settled",
         "tid",
     )
 
     def __init__(self, tid: int, batch: CommitBatch,
                  index_entries: _IndexEntries,
-                 ref_entries: _RefEntries,
+                 ref_entries: _RefEntries | None,
                  flipped: list[tuple[int, Any, int]],
                  delta: dict[str, Any] | None,
                  deletes: list[tuple[int, TypeInfo, Any | None]],
-                 blob_swaps: list[tuple[Any, str, int, int, bytes]],
-                 births: dict[int, _Birth]) -> None:
+                 blob_swaps: list[_BlobSwap],
+                 births: dict[int, _Birth], actor: int, at: int) -> None:
         self.tid = tid
         self.batch = batch
         self.index_entries = index_entries
-        self.ref_entries = ref_entries  # (referrer oid, {target oids}) — #20
+        self.ref_entries = ref_entries  # #20; None: the reverse index was not built at P1
         self.flipped = flipped  # (oid, obj, state before the P1 flip)
         self.delta = delta  # COMMIT-DELTA-v2 map; built only when consumers watch
         self.deletes = deletes  # (oid, ti, live instance or None) — ADR-003
-        # (obj, field, blob_oid, size, hash): swap each committed streamed-write
-        # source to a readable BlobHandle in P3, AFTER durability (ADR-007 §4).
+        # Swapped to readable BlobHandles in P3, AFTER durability (ADR-007 §4).
         self.blob_swaps = blob_swaps
         self.births = births  # the write gate's baselines, needed again if P2 fails
+        self.actor = actor  # the audit stamps, for a consumer that attaches while P2 runs
+        self.at = at
+        self.settled = False  # P3 or the rollback ran; a read may do that before the commit does
+        self.failure: BaseException | None = None  # what P3 raised, for the commit to raise
 
 
 class _CommitAttempt:
@@ -305,6 +356,7 @@ class Store:
         self._closed = False
         if lock is not None:
             lock.on_fork = self._leave_to_the_parent
+        self._in_flight: _InFlight | None = None  # the async commit whose P2 runs right now
         self._superseded = False  # another writer committed: final, even once discard() re-reads the TIDs
         self._registry = ObjectRegistry()
         self._new: dict[int, Any] = {}
@@ -457,7 +509,7 @@ class Store:
         )
         cache_blobs = cached["classes"] if cached is not None else None
         reverse_blob = cached["reverse"] if cached is not None else None
-        self._index = IndexManager(backend, self._lineage_for,
+        self._index = IndexManager(self._scan_committed, self._lineage_for,
                                    self._persisted_fields.keys, cache_blobs,
                                    reverse_blob)
 
@@ -518,6 +570,7 @@ class Store:
         A discarded NEW entity is untracked again (no OID): ``store()`` it to write it.
         """
         self._enter()
+        self._settle_in_flight()
         first_unallocated_tid = self._alloc.tid_watermark
         for oid, new_entity in [*self._new.items(), *self._cancelled_new.items()]:
             detach(new_entity)
@@ -728,6 +781,7 @@ class Store:
                 )
         if self._io is not None:
             self._io.shutdown(wait=True)
+        self._release_in_flight()
         # Persist the built indexes to the sidecar (ADR-005 / #12) so the next
         # open loads them instead of rebuilding — outside any txn, stamped with
         # the committed watermark; a no-op if nothing was indexed this session.
@@ -881,9 +935,14 @@ class Store:
             return False
         ci = self._index.ensure(ti)
         oid = ci.unique[field].get(value)
-        if oid is None or oid in self._deleted:
+        if oid is None:
             return False
         return self._delete_oid(self._registry.get(oid), oid, ti)
+
+    def _is_being_deleted(self, oid: int) -> bool:
+        """Report whether a delete of ``oid`` is buffered, or being written by an async commit."""
+        flight = self._in_flight
+        return oid in self._deleted or (flight is not None and oid in flight.deleted)
 
     def _delete_instance(self, obj: object) -> bool:
         _require_entity(obj)
@@ -917,6 +976,8 @@ class Store:
         self._dirty.pop(oid, None)  # ADR-003 precedence: the delete wins
         if obj is not None:
             set_state(obj, STATE_DELETED)
+        if self._is_being_deleted(oid):
+            return False  # an instance read since: its record goes already, once is enough
         self._deleted[oid] = (ti, obj)
         return True
 
@@ -971,7 +1032,7 @@ class Store:
         oid = ci.unique[field].get(value)
         if oid is None:
             return None
-        rec = self._backend.load_many([oid]).get(oid)
+        rec = self._committed().load_many([oid]).get(oid)
         return hashlib.sha256(rec.payload).hexdigest() if rec is not None else None
 
     def _find_by_key(self, ti: TypeInfo, field: str, value: object) -> object | None:
@@ -983,7 +1044,7 @@ class Store:
         if self._cid_by_typename.get(ti.typename) is not None:
             ci = self._index.ensure(ti)
             oid = ci.unique[field].get(value)
-            if oid is not None and oid not in self._deleted:
+            if oid is not None and not self._is_being_deleted(oid):
                 # The LOOKUP is read-unfenced by design (ADR-008 W3-3): a filtered lookup would
                 # duplicate-then-collide. The RETURN is fenced (W4-6): a committed survivor the
                 # principal cannot READ is denied, failing closed on absent labels too. The write
@@ -1019,6 +1080,7 @@ class Store:
         ``DanglingRefError`` (strict deletes).
         """
         self._enter()
+        self._settle_in_flight()
         if self._contribute_fn is not None:  # a follower: fan in to the coordinator
             return self._contribute()
         capture = self._p1_capture()
@@ -1053,7 +1115,7 @@ class Store:
         for oid, obj in self._dirty.items():
             if oid in self._new:
                 continue
-            rec = self._backend.load_many([oid]).get(oid)
+            rec = self._committed().load_many([oid]).get(oid)
             base = hashlib.sha256(rec.payload).hexdigest() if rec is not None else None
             items.append((obj, base))
         if not items:
@@ -1099,9 +1161,10 @@ class Store:
             for oid, cid, payload in encoded.records
         ]
         batch = self._build_batch(tid, records, encoded, deletes)
+        actor, at = self.principal.uid, self._clock()
         delta = (
             build_delta(tid, records, encoded.new_types, self._root_oid, priors, delete_ops,
-                        actor=self.principal.uid, at=self._clock())
+                        actor=actor, at=at)
             if self._consumers
             else None
         )
@@ -1112,7 +1175,7 @@ class Store:
         births, self._births = self._births, {}  # a failed P2 puts them back
         self._cancelled_new.clear()  # the cancelled inserts are final once a commit captured
         return _Capture(tid, batch, index_entries, ref_entries, flipped, delta,
-                        deletes, encoded.blob_swaps, births)
+                        deletes, encoded.blob_swaps, births, actor, at)
 
     def _assert_lease_held(self) -> None:
         if self._superseded or (self._lock is not None and self._lock.lost):
@@ -1125,7 +1188,7 @@ class Store:
         self,
         pending: dict[int, Any],
         deletes: list[tuple[int, TypeInfo, Any | None]],
-    ) -> tuple[_IndexEntries, _RefEntries, dict[int, StoredRecord]]:
+    ) -> tuple[_IndexEntries, _RefEntries | None, dict[int, StoredRecord]]:
         """Run every P1 check that must reject before the TID exists; return what P2 and P3 reuse.
 
         Unique, sorted-temporal, dangling-delete and write-gate failures all raise here, so a
@@ -1137,11 +1200,12 @@ class Store:
             ti = type_info(obj)
             if ti.protected:  # collected for the write gate — free in this loop
                 prot_pending.append((oid, obj, ti))
-            relevant = {s.name for s in ti.specs if s.indexed or s.unique or s.sorted}
-            if relevant:
-                index_entries.append(
-                    (oid, ti, {name: getattr(obj, name) for name in relevant})
-                )
+            values = {s.name: getattr(obj, s.name) for s in ti.specs
+                      if s.indexed or s.unique or s.sorted}
+            for name, value in values.items():
+                if isinstance(value, list):  # P3 must not see what a task appends during P2
+                    values[name] = list(cast("list[Any]", value))
+            index_entries.append((oid, ti, values))
         prot_deletes = [(oid, ti) for oid, ti, _ in deletes if ti.protected]
         # #110: the eager dangling-ref check (debug/strict_deletes) needs the reverse index built,
         # so force it before the ref-harvest gate; unarmed, the gate below stays lazy (spec §5).
@@ -1150,21 +1214,21 @@ class Store:
             self._index.ensure_reverse()
         # #20: harvest outgoing refs for the reverse index — only when it is
         # already built (spec §5: an unwatched store pays nothing for it).
-        ref_entries: _RefEntries = (
+        ref_entries: _RefEntries | None = (
             [(oid, self._harvest_live_refs(obj)) for oid, obj in pending.items()]
-            if self._index.reverse_built else []
+            if self._index.reverse_built else None
         )
         # #110: name any surviving record still pointing at a just-deleted OID,
         # BEFORE the TID is allocated (a strict raise must leave the sequence
         # gapless, invariant 5; validation precedes allocation, same as encoding
         # and unique checks above).
         if dangling_check_armed:
-            self._check_dangling_deletes(deletes, ref_entries)
+            self._check_dangling_deletes(deletes, ref_entries or [])
+        self._index.check_hashable(index_entries)
         self._index.check_unique(index_entries, deleted=set(self._deleted))
-        # #106 / ADR-004 §4: reject a SortedIndex datetime field mixing naive +
-        # aware values BEFORE the TID is allocated (gapless sequence, invariant 5)
-        # — a mixed sorted run would raise a bare TypeError deep in bisect/insort.
-        self._index.check_sorted_temporal(index_entries)
+        # #106 / ADR-004 §4: refuse a commit that starts a mix of naive and aware
+        # values in a SortedIndex datetime field, for which no order exists.
+        self._index.check_sorted_temporal(index_entries, deleted=self._deleted)
         # The write gate (ADR-008, W2-5) — the consistency-before-commit family:
         # a denial rejects like a unique violation, strictly pre-TID, and BEFORE
         # the encode loop (a denied commit must not stream-hash blob sources).
@@ -1266,7 +1330,7 @@ class Store:
         missing = [oid for oid in want if oid not in gate_records]
         prior_records = dict(gate_records)
         if missing:
-            prior_records.update(self._backend.load_many(missing))
+            prior_records.update(self._committed().load_many(missing))
         for oid in persisted_oids:
             rec = prior_records.get(oid)
             if rec is None:
@@ -1390,7 +1454,7 @@ class Store:
         containers = {birth.container_oid for birth in self._births.values()
                       if birth.container_oid is not None}
         persisted_oids += containers.difference(persisted_oids, self._new)
-        records = self._backend.load_many(persisted_oids) if persisted_oids else {}
+        records = self._committed().load_many(persisted_oids) if persisted_oids else {}
         labels = {oid: self._prior_labels(rec) for oid, rec in records.items()}
         for oid, obj, ti in prot_pending:
             prior = labels.get(oid)
@@ -1435,6 +1499,57 @@ class Store:
             applied.set_result(None)
         return applied
 
+    def _start_async_p2(self, capture: _Capture,
+                        at_turn_end: Callable[[Callable[[], object]], object]) -> Future[None]:
+        """P2 for a commit that lets the loop go on; reads keep the state before it meanwhile."""
+        applied = self._start_p2(capture.batch)
+        self._in_flight = _InFlight(capture, applied, at_turn_end)
+        return applied
+
+    def _committed(self) -> StorageBackend | StorageReadView:
+        """Return where to read records from: the state the indexes and ``last_tid`` reflect.
+
+        While an async P2 runs, the backend's own connection sees its uncommitted rows (ADR-002),
+        so reads take the view that :meth:`_guard` pinned.
+        """
+        if self._in_flight is not None and self._in_flight.view is not None:
+            return self._in_flight.view
+        return self._backend
+
+    def _scan_committed(self, cid: int) -> Iterator[StoredRecord]:
+        return self._committed().scan_type(cid)
+
+    def _pin_before_in_flight(self, flight: _InFlight) -> None:
+        """Pin the state before the running commit, or finish that commit if it is durable.
+
+        Pinned at the first read, not at P1, so a commit nobody reads beside pays nothing, and
+        only for this turn of the loop: a view held at every COMMIT would keep SQLite from ever
+        resetting its WAL. A durable commit only waits for its P3; without that the indexes
+        would name records that are gone.
+        """
+        view = self._backend.read_view()
+        if int(view.boot().meta.get("next_tid", TID_BASE)) == flight.capture.tid:
+            flight.view = view
+            flight.at_turn_end(flight.unpin)
+            return
+        view.close()
+        self._settle_in_flight()
+
+    def _settle_in_flight(self) -> None:
+        """Wait for a running async P2 and finish that commit; its own task then only returns.
+
+        What P3 raises belongs to that commit, whose task raises it, and not to this caller.
+        """
+        flight = self._in_flight
+        if flight is not None:
+            with suppress(Exception):
+                self._settle_p2(flight.capture, _outcome_of(flight.applied))
+
+    def _release_in_flight(self) -> None:
+        flight, self._in_flight = self._in_flight, None
+        if flight is not None:
+            flight.unpin()
+
     def _settle_p2(self, capture: _Capture, failure: BaseException | None) -> None:
         """Bring the engine in line with a P2 the commit could not simply return from.
 
@@ -1442,8 +1557,16 @@ class Store:
         that became durable is finalized: rolling it back would reuse its TID and the backend
         would refuse the retry as another writer's.
         """
+        if capture.settled:  # a read or a sync commit on the loop finished it already
+            if capture.failure is not None:
+                raise capture.failure
+            return
         if failure is None:
-            self._p3_finalize(capture)
+            try:
+                self._p3_finalize(capture)
+            except BaseException as exc:
+                capture.failure = exc
+                raise
             return
         self._superseded = self._superseded or isinstance(failure, LeaseLostError)
         self._p2_rollback(capture)
@@ -1454,9 +1577,15 @@ class Store:
         A failed P2 was never durable. An entity that a racing write already re-buffered is left as
         that write made it.
         """
+        capture.settled = True
+        self._release_in_flight()
         self._alloc._next_tid = capture.tid  # gapless TID reuse, invariant 5
         for oid, obj, prior in capture.flipped:
-            if prior == STATE_NEW:
+            if oid in self._deleted:  # a task deleted it during P2, and the delete wins
+                if prior == STATE_NEW:  # no record ever existed, as in _delete_oid
+                    del self._deleted[oid]
+                    self._cancelled_new[oid] = obj
+            elif prior == STATE_NEW:
                 set_state(obj, STATE_NEW)
                 self._dirty.pop(oid, None)  # racing write during failed P2
                 self._new[oid] = obj
@@ -1467,12 +1596,21 @@ class Store:
         for oid, ti, obj in capture.deletes:  # the deletions stay buffered too
             self._deleted[oid] = (ti, obj)
 
+    def _ref_entries_of(self, capture: _Capture) -> _RefEntries:
+        """Return the batch's refs, harvested now if a read built the reverse index after P1."""
+        if capture.ref_entries is not None:
+            return capture.ref_entries
+        if not self._index.reverse_built:
+            return []
+        return [(rec.oid, harvest_ref_oids(decode_payload(rec.payload)))
+                for rec in capture.batch.records]
+
     def _p3_finalize(self, capture: _Capture) -> int:
         """P3 (owner): indexes and watermark reflect the now-durable batch."""
-        self._index.apply(capture.index_entries)
-        self._index.apply_reverse(capture.ref_entries)  # #20 reverse-ref fold
-        self._index.apply_deletes([(oid, ti) for oid, ti, _ in capture.deletes])
-        self._index.remove_reverse([oid for oid, _, _ in capture.deletes])  # #20-B delete-fold
+        capture.settled = True
+        self._last_tid = capture.tid
+        self._release_in_flight()
+        self._fold_into_indexes(capture)
         for oid, _, obj in capture.deletes:
             # The identity contract ends with the record: write-bar any live
             # instance (incl. twins hydrated after the delete was buffered),
@@ -1482,7 +1620,10 @@ class Store:
                 set_state(live, STATE_DELETED)
             self._registry.discard(oid)
             self._fingerprints.pop(oid, None)
-        self._pending_upserts.clear()  # the committed unique map takes over
+            self._dirty.pop(oid, None)  # an edit made during P2: the delete wins (ADR-003)
+        # The committed unique map takes over, except for what a task upserted during P2.
+        self._pending_upserts = {key: obj for key, obj in self._pending_upserts.items()
+                                 if state_of(obj) == STATE_NEW}
         if self._prestamp_labels:  # protected NEW records only; nothing to do otherwise
             for oid, _, _ in capture.flipped:
                 self._prestamp_labels.pop(oid, None)
@@ -1491,12 +1632,15 @@ class Store:
         # the live field to a readable BlobHandle, as store.get returns it, so
         # .size/.hash/.bytes()/open_blob work without a reopen (ADR-007 §4). Untracked
         # (set_field) — this is the post-commit rehydration, not a mutation.
-        for obj, field, boid, size, digest in capture.blob_swaps:
+        for swap in capture.blob_swaps:
+            if swap.is_outdated():
+                continue
             # engine-only BlobHandle constructor (users never call _bind)
             # a protected owner's handle re-gates .bytes() like a hydrated one (ADR-008 W4-3)
-            owner_oid = oid_of(obj) if type_info(obj).protected else None
-            handle = BlobHandle._bind(boid, size, digest, self, owner_oid=owner_oid)
-            set_field(obj, field, handle)
+            owner_oid = oid_of(swap.obj) if type_info(swap.obj).protected else None
+            handle = BlobHandle._bind(swap.blob_oid, swap.size, swap.digest, self,
+                                      owner_oid=owner_oid)
+            set_field(swap.obj, swap.field, handle)
         if self._debug:
             # A blob-bearing entity's stored payload carries the real blob OID but the sweep
             # recomputes a content-only (oid-0) descriptor, so fingerprint it through the same
@@ -1504,17 +1648,37 @@ class Store:
             # records keep the cheap stored-crc.
             flipped_by_oid = {oid: obj for oid, obj, _ in capture.flipped}
             for rec in capture.batch.records:
-                obj = flipped_by_oid.get(rec.oid)
-                if obj is not None and self._blob_positions(type_info(obj)):
-                    self._fingerprints[rec.oid] = _crc(
-                        self._fingerprint_payload(obj, type_info(obj))
-                    )
-                else:
-                    self._fingerprints[rec.oid] = _crc(rec.payload)
-        self._last_tid = capture.tid
+                self._fingerprints[rec.oid] = self._fingerprint_of(rec, flipped_by_oid[rec.oid])
         if capture.delta is not None:
             self._deliver(capture.delta)
         return capture.tid
+
+    def _fold_into_indexes(self, capture: _Capture) -> None:
+        """Bring the built indexes up to the durable batch, or drop them all.
+
+        P1 refuses what cannot be indexed, so nothing should raise here. If it does, the commit
+        still stands: a half-folded index is dropped and built from the records (invariant 11).
+        """
+        try:
+            self._index.apply(capture.index_entries)
+            self._index.apply_reverse(self._ref_entries_of(capture))  # #20 reverse-ref fold
+            self._index.apply_deletes([(oid, ti) for oid, ti, _ in capture.deletes])
+            self._index.remove_reverse([oid for oid, _, _ in capture.deletes])  # #20-B delete-fold
+        except BaseException as exc:
+            self._index.forget()
+            if not isinstance(exc, Exception):
+                raise  # an interrupt
+            logger.warning("indexes_dropped", extra={"error": type(exc).__name__})
+
+    def _fingerprint_of(self, rec: StoredRecord, obj: object) -> int:
+        """Return the debug fingerprint of a record just written from ``obj``."""
+        ti = type_info(obj)
+        if not self._blob_positions(ti):
+            return _crc(rec.payload)
+        try:
+            return _crc(self._fingerprint_payload(obj, ti))
+        except Exception:  # noqa: BLE001 - whatever a task wrote during P2, this commit is durable
+            return -1  # equals no crc, so the next commit takes the entity as changed
 
     def _deliver(self, delta: dict[str, Any]) -> None:
         """Hand the now-durable commit's delta to every attached consumer,
@@ -1611,7 +1775,7 @@ class Store:
             else:
                 unresolved.append(oid)
         if unresolved:
-            for oid, rec in self._backend.load_many(unresolved).items():
+            for oid, rec in self._committed().load_many(unresolved).items():
                 name = self._typename_by_cid.get(rec.cid)
                 if name is not None:
                     out[oid] = name
@@ -1765,7 +1929,24 @@ class Store:
             )
         if any(existing is consumer for existing in self._consumers):
             raise DataCrystalError("this consumer is already attached")
+        if self._in_flight is not None and self._in_flight.capture.delta is None:
+            self._in_flight.capture.delta = self._delta_in_flight(self._in_flight.capture)
         self._consumers.append(consumer)
+
+    def _delta_in_flight(self, capture: _Capture) -> dict[str, Any]:
+        """Build the delta of a commit that started unwatched, for a consumer attached since.
+
+        The priors are still there: :meth:`_committed` reads the state before that commit.
+        """
+        batch = capture.batch
+        priors = self._committed().load_many([*(rec.oid for rec in batch.records), *batch.deletes])
+        root_oid = batch.meta["root_oid"]
+        return build_delta(
+            batch.tid, batch.records, batch.new_types, int(root_oid) if root_oid else None,
+            {rec.oid: priors[rec.oid].payload for rec in batch.records if rec.oid in priors},
+            [(oid, priors[oid].cid, priors[oid].payload) for oid in batch.deletes],
+            actor=capture.actor, at=capture.at,
+        )
 
     def detach(self, consumer: DeltaConsumer) -> None:
         """Detach a previously attached delta consumer.
@@ -1891,7 +2072,7 @@ class Store:
         items: list[Any] = list(refs)  # a class without kwargs falls through
         wanted = _wanted_oids(items)
         missing = [oid for oid in wanted if self._registry.get(oid) is None]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         return [self._deref_item(item, cache) for item in items]
 
     def _deref_item(self, item: object, cache: dict[int, StoredRecord]) -> object:
@@ -1925,7 +2106,7 @@ class Store:
             oid for oid in oids
             if oid is not None and self._registry.get(oid) is None
         ]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         if ti.protected:
             # get()'s twin for a bulk key lookup (ADR-008 W3-3): a denied row
             # is a None slot, exactly like a missing key (R12) — the list
@@ -1958,7 +2139,7 @@ class Store:
         """
         oids = list(oids)
         missing = [o for o in oids if self._registry.get(o) is None]
-        cache = self._backend.load_many(missing) if missing else {}
+        cache = self._committed().load_many(missing) if missing else {}
         return [self._load_oid(o, cache) for o in oids]
 
     def _get_by_key_unchecked[T](self, cls: type[T], field: str, value: object) -> T | None:
@@ -2065,7 +2246,7 @@ class Store:
         if is_root(p):
             return self._get_many_unchecked(oids)
         survivors, to_load = self._readable_registered(oids, p)
-        cache = self._backend.load_many(to_load) if to_load else {}
+        cache = self._committed().load_many(to_load) if to_load else {}
         survivors += self._readable_unregistered(to_load, cache, p)
         survivors.sort()  # deterministic ascending-OID order
         return [self._load_oid(o, cache) for o in survivors]
@@ -2117,7 +2298,7 @@ class Store:
         for typename in list(self._cids_by_typename):
             ti = TYPES_BY_NAME.get(typename)
             for cid in list(self._cids_by_typename.get(typename, ())):
-                for rec in self._backend.scan_type(cid):
+                for rec in self._committed().scan_type(cid):
                     try:
                         if ti is None:
                             raise SchemaMismatchError(
@@ -2155,7 +2336,7 @@ class Store:
             stale = [c for c in lineage if c != current]
             if not stale:
                 continue
-            oids = [rec.oid for c in stale for rec in self._backend.scan_type(c)]
+            oids = [rec.oid for c in stale for rec in self._committed().scan_type(c)]
             migrated_before = migrated
             for start in range(0, len(oids), batch):
                 # write plumbing (ADR-008 W3-3 bypass): migrate must see and
@@ -2286,9 +2467,10 @@ class Store:
     def query_iter(self, target: type | Condition) -> Iterator[Any]:
         """Iterate the committed result set of :meth:`query` chunk by chunk, in bounded memory.
 
-        It hydrates exactly like ``query()`` and reads committed state at iteration time. The peak
-        live set is O(chunk); the owner guard is re-asserted on every pull. On ``protected=True``
-        the principal in effect at call time is captured (ADR-008 W3-2), so a stream opened inside
+        It hydrates like ``query()`` and reads committed state at iteration time: an entity whose
+        deletion was committed before its chunk loads is left out. A chunk of large records holds
+        fewer; the owner guard is re-asserted on every pull. On ``protected=True`` the principal
+        in effect at call time is captured (ADR-008 W3-2), so a stream opened inside
         ``acting_as(agent)`` keeps that view after the scope exits.
         """
         self._enter()
@@ -2306,18 +2488,45 @@ class Store:
         candidate, residual = self._candidates(ti, ci, cond, principal)
         live_cond = stored_condition(residual) if residual is not None else None
         oids = list(candidate)
-        for start in range(0, len(oids), _RAW_CHUNK):
+        planned_at = self._last_tid
+        reached = 0
+        while reached < len(oids):
             self._guard()  # ADR-001: re-assert before hydrating each new chunk
-            # _get_many_unchecked hydrates one chunk: candidates were filtered above under the
-            # CAPTURED principal (ADR-008 W3-2), and a checked get_many() would re-check under the
-            # ambient one if acting_as() has exited. Reassigning `chunk` each round lets the
-            # previous chunk be collected (the O(chunk) bound).
-            chunk = self._get_many_unchecked(oids[start:start + _RAW_CHUNK])
+            if self._last_tid != planned_at:  # the loop body may have deleted what is to come
+                extent = self._index.ensure(ti).extent
+                oids, reached = [oid for oid in oids[reached:] if oid in extent], 0
+                planned_at = self._last_tid
+            # _load_chunk loads without a permission check: candidates were filtered above under
+            # the CAPTURED principal (ADR-008 W3-2), and a checked get_many() would re-check under
+            # the ambient one if acting_as() has exited.
+            chunk = self._load_chunk(oids, reached)
+            reached += len(chunk)
             if live_cond is not None:
-                chunk = [o for o in chunk if live_cond.evaluate(o)]
-            for obj in chunk:
+                chunk = deque(o for o in chunk if live_cond.evaluate(o))
+            while chunk:  # popped, so that this chunk is gone before the next one loads
                 self._guard()  # ADR-001: re-assert on EVERY __next__
-                yield obj
+                yield chunk.popleft()
+
+    def _load_chunk(self, oids: list[int], start: int) -> deque[Any]:
+        """Hydrate the next chunk of ``oids``: ``_RAW_CHUNK`` entities, or fewer large ones.
+
+        Storage tells a record's size only by loading it, so the chunk is read in batches that
+        grow while the average seen so far fits what is left of ``_CHUNK_BYTES``.
+        """
+        chunk: deque[Any] = deque()
+        room, loaded, batch = _CHUNK_BYTES, 0, 1
+        end = min(start + _RAW_CHUNK, len(oids))
+        while start < end and room > 0:
+            part = oids[start:min(start + batch, end)]
+            start += len(part)
+            missing = [oid for oid in part if self._registry.get(oid) is None]
+            cache = self._committed().load_many(missing) if missing else {}
+            chunk.extend(self._load_oid(oid, cache) for oid in part)
+            loaded += len(cache)
+            room -= sum(len(record.payload) for record in cache.values())
+            fitting = room * loaded // max(_CHUNK_BYTES - room, 1) if loaded else batch * 4
+            batch = max(1, min(fitting, batch * 4, _MAX_BATCH))
+        return chunk
 
     # -- engine internals ----------------------------------------------------
 
@@ -2341,7 +2550,7 @@ class Store:
         """
         for start in range(0, len(oids), _RAW_CHUNK):
             chunk = oids[start:start + _RAW_CHUNK]
-            records = self._backend.load_many(chunk)
+            records = self._committed().load_many(chunk)
             for oid in chunk:
                 rec = records.get(oid)
                 if rec is None:
@@ -2369,6 +2578,8 @@ class Store:
             raise StoreClosedError(_CLOSED)
         if threading.get_ident() != self._owner:
             raise WrongThreadError(_THREAD_RECIPE)
+        if self._in_flight is not None and self._in_flight.view is None:
+            self._pin_before_in_flight(self._in_flight)
 
     def _enter(self) -> None:
         """Public API boundary: guard, then piggyback the work the owner
@@ -2654,7 +2865,7 @@ class Store:
             if labels is not None and can_read_row(p, *labels):
                 return
         else:
-            rec = self._backend.load_many([owner_oid]).get(owner_oid)
+            rec = self._committed().load_many([owner_oid]).get(owner_oid)
             if rec is not None:
                 owner, groups, read_floor, _wf = self._prior_labels(rec)
                 if can_read_row(p, owner, groups, read_floor):
@@ -2672,7 +2883,7 @@ class Store:
         another store's blob does not share with the row.
         """
         self._guard()
-        stored = self._backend.load_blob(blob_oid)
+        stored = self._committed().load_blob(blob_oid)
         if stored is None:
             raise DanglingRefError(
                 f"no blob for oid {blob_oid} in the store — deleted (v0.x "
@@ -2828,7 +3039,7 @@ class Store:
                 return checked
         rec = cache.get(oid) if cache else None
         if rec is None:
-            rec = self._backend.load_many([oid]).get(oid)
+            rec = self._committed().load_many([oid]).get(oid)
         if rec is None:
             raise DanglingRefError(
                 f"no record for oid {oid} in the store — deleted "
@@ -2915,7 +3126,7 @@ class Store:
                 return existing
             rec = cache.get(child_oid) if cache else None
             if rec is None:
-                rec = self._backend.load_many([child_oid]).get(child_oid)
+                rec = self._committed().load_many([child_oid]).get(child_oid)
             if rec is None:
                 raise DanglingRefError(
                     f"no record for oid {child_oid} in the store — deleted "
@@ -3036,6 +3247,8 @@ class Store:
 
 
 _RAW_CHUNK = 8192  # records per load_many in decode-level scans (peak-RAM bound)
+_CHUNK_BYTES = 8 << 20  # payload bytes per query_iter chunk; records of up to 1 KiB fill _RAW_CHUNK
+_MAX_BATCH = 500  # as many as SQLite loads per statement, so smaller batches would cost more
 
 
 class _RawView:
@@ -3305,7 +3518,7 @@ def _note_streamed_swaps(
     values: list[Any],
     blob_positions: frozenset[int],
     payload: bytes,
-    blob_swaps: list[tuple[Any, str, int, int, bytes]],
+    blob_swaps: list[_BlobSwap],
 ) -> None:
     """Record the raw-bytes and streamed-source fields of one encoded entity for the P3 swap.
 
@@ -3321,7 +3534,7 @@ def _note_streamed_swaps(
         for i in swap_positions:
             tok = cast("BlobToken", decoded[i])  # the field's BLOB_EXT descriptor
             blob_swaps.append(
-                (obj, ti.field_names[i], tok.blob_oid, tok.size, tok.hash)
+                _BlobSwap(obj, ti.field_names[i], values[i], tok.blob_oid, tok.size, tok.hash)
             )
 
 

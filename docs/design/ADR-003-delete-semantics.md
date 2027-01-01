@@ -37,6 +37,7 @@ delete shape hostage to a v1 feature.
    the TID (invariant 5, gapless).
 3. **Precedence**: a buffered delete wins over any buffered write to the same OID
    in the same commit (the write is dropped, deterministically).
+   The same holds while an async commit is writing the delete.
 4. **Entity lifecycle**: a fourth state, `DELETED`. Mutating or re-`store()`ing a
    DELETED instance raises `DeletedEntityError` (pre-mutation, like every write
    barrier); re-deleting returns `False`. Field *reads* keep working (it is a

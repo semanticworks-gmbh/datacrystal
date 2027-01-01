@@ -15,7 +15,7 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 - `dc.Condition`, the query AST that every read takes in place of an entity class, and `datacrystal.web.Writer`, the `typing.Protocol` of the awaitable `submit_write` returns (#199).
   Both are annotation names: `Pred`, `And`, `Or`, `Not` and the owner-thread writer class stay private, and a route types its writer as `Annotated[Writer, Depends(submit_write)]`.
 - Operational events through stdlib logging (#195): the `datacrystal` logger carries a `NullHandler` and the library configures nothing else.
-  Five events log, each with its fields in `extra=`: `index_cache_discarded`, `records_migrated`, `stale_lease_reclaimed`, `fts_sidecar_rebuilt` and `follower_resynced`; the commit path logs nothing.
+  Six events log, each with its fields in `extra=`: `index_cache_discarded`, `indexes_dropped`, `records_migrated`, `stale_lease_reclaimed`, `fts_sidecar_rebuilt` and `follower_resynced`; only `indexes_dropped` comes from the commit path.
   A new how-to shows a structlog app rendering the fields, and the reference lists every event.
 
 ### Changed
@@ -38,6 +38,42 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- `query_iter()` limits a chunk in bytes as well: up to 8,192 entities as before, but no more records once they pass 8 MiB.
+  Before, 3,000 records of 100 KB were all loaded for the first pull.
+- `query_iter()` leaves out an entity whose deletion was committed before its chunk loads.
+  Before, a stream over more than 8,192 entities raised `DanglingRefError` for it.
+- An index key goes when the last object that holds it does.
+  Before, the live index kept it: a range with a value of another type and an `order_by` after the last `Decimal("NaN")` was removed raised on the store but not on a snapshot, and an aware `datetime` was refused after the last naive one was gone.
+- `count()`, `query()`, `pluck()` and `query_iter()` see every committed object of a class without an indexed field.
+  Before, objects committed after the first read of the class were missing, also after a reopen, because `index.cache` kept the wrong extent; the same commits were missing from a cached `incoming()`.
+  The first open with this version rebuilds every index once, which repairs existing stores.
+- A commit that mixes types in one `SortedIndex` field, or changes the type of all its values, succeeds, and the indexes of the other classes take it in.
+  Before, it raised `TypeError` after it was durable, and rows of other classes were missing from their indexes, also after a reopen.
+  While a mix is stored, only a range or an `order_by` on that field raises `MixedTemporalIndexError`; before, every read of the class raised after a reopen, and with a `Unique` field also the commit that repairs it.
+  The same holds for a `Decimal("NaN")` stored before its field became a `SortedIndex` (`ValueError`).
+- Objects of a stored mix of naive and aware datetimes in a `SortedIndex` field can be edited, and the mix repaired in one commit or in steps; one commit may also change all values of a field from naive to aware.
+  Before, a commit was compared with one arbitrary stored value, or could not build the index of the mix, and was refused with `MixedTemporalIndexError`.
+  A commit that starts a new mix is still refused.
+- A value that cannot be an index key (a dict, a tuple, a nested list, `Decimal("sNaN")`) in an indexed field is refused with a `TypeError` before the TID is allocated.
+  Before, the commit raised after it was durable or, with no index built yet, went through; from the next open on every read of the class raised.
+- Any other error while the indexes take in a durable commit drops them for a rebuild and logs `indexes_dropped`; the commit succeeds and consumers get its delta.
+- An error raised after an async commit became durable, such as a `ConsumerDetachedWarning` under `-W error`, always reaches the task that awaits the commit, and no other caller.
+- Changes made on the loop while an async commit is written:
+  - An object whose delete is being written is treated like one with a buffered delete: a second `delete()` returns `False`, an edit raises `DeletedEntityError`, or is dropped if the instance was loaded after the delete, and `upsert()` of its key inserts a new object.
+    Before, the second delete made every later commit raise an internal error while a consumer was attached, and an edit or an upsert made the next commit raise `DeletedEntityError`.
+  - Deleting a new object during a write that then fails cancels its insert; before, later commits raised the same internal error.
+  - A list element added to an indexed field is found once its own commit is done; before, the index, and `index.cache`, could hold it without a commit.
+  - A value assigned to a `dc.Blob` field whose earlier value is being written stays, and the next commit stores it.
+    Before, the end of the running commit put the earlier value back and the new one was lost without an error.
+  - A consumer attached during the write gets the delta of that commit; before, it was detached at the next one.
+- A read beside a running async commit answers from the last finished commit, on every surface.
+  Before, `pluck`, a residual `count` and the first index build of a class could see rows that were not committed, and `query`, `get`, `get_many`, `query_iter` and `Lazy.get()` could raise for an entity the commit was deleting.
+  An index or `incoming()` first built in that moment kept the rows of a commit that then failed, or missed those of one that succeeded, until the store was reopened.
+- A synchronous `commit()` or `discard()` on a store whose async commit is still running waits for that commit first.
+  Before, `last_tid` could go back by one, and a `discard()` could end the running SQLite transaction half way.
+- A changed default, or `default_factory`, of an indexed field that old records lack is noticed at the next open.
+  Before, `index.cache` kept answering with the default of the earlier code: a query found objects under a value no loaded object had.
+  A factory that gives another value on each call, such as `datetime.now`, makes its class rebuild at every open.
 - A `dc.BlobHandle` of another store can no longer be committed as if its blob were here.
   Before, only its descriptor was written, and after a reopen the field returned the bytes of a different blob that has the same OID in this store, without an error.
   `commit()` and `open_blob()` now raise `ValueError` unless the store holds exactly that blob, and take no TID; to copy the blob, assign `handle.bytes()`.

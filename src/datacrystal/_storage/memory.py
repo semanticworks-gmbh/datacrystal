@@ -122,31 +122,32 @@ class MemoryBackend:
             return self._blobs.get(oid)
 
     def apply(self, batch: CommitBatch) -> None:
+        # Materialize streamed blobs first: consuming a source is the only step that can fail
+        # (it may raise or lie about its size), so it precedes any state change and gives the
+        # all-or-nothing atomicity sqlite gets from BEGIN IMMEDIATE/ROLLBACK. It runs outside the
+        # lock, so that a slow source does not block readers, as on sqlite.
+        streamed: list[StoredBlob] = []
+        for sb in batch.blob_streams:  # no blobopen → materialize the chunks
+            data = b"".join(sb.open_chunks())
+            if len(data) != sb.size:
+                raise ValueError(
+                    f"streamed blob oid={sb.oid} produced {len(data)} bytes "
+                    f"but declared size {sb.size}"
+                )
+            if hashlib.sha256(data).digest() != sb.hash:
+                # Same guard as the sqlite fill: a source whose two passes
+                # disagree would store a descriptor hash that lies about the
+                # bytes. Reject before any state mutates (atomicity parity).
+                raise ValueError(
+                    f"streamed blob oid={sb.oid} bytes changed between the "
+                    "hashing pass and the fill pass (the source is "
+                    "non-deterministic)"
+                )
+            streamed.append(StoredBlob(
+                oid=sb.oid, tid=sb.tid, size=sb.size, hash=sb.hash, data=data
+            ))
         with self._lock:
             refuse_superseded_writer(batch, self._meta.get("next_tid"))
-            # Materialize streamed blobs first: consuming a source is the only step that can fail
-            # (it may raise or lie about its size), so it precedes any state change and gives the
-            # all-or-nothing atomicity sqlite gets from BEGIN IMMEDIATE/ROLLBACK.
-            streamed: list[StoredBlob] = []
-            for sb in batch.blob_streams:  # no blobopen → materialize the chunks
-                data = b"".join(sb.open_chunks())
-                if len(data) != sb.size:
-                    raise ValueError(
-                        f"streamed blob oid={sb.oid} produced {len(data)} bytes "
-                        f"but declared size {sb.size}"
-                    )
-                if hashlib.sha256(data).digest() != sb.hash:
-                    # Same guard as the sqlite fill: a source whose two passes
-                    # disagree would store a descriptor hash that lies about the
-                    # bytes. Reject before any state mutates (atomicity parity).
-                    raise ValueError(
-                        f"streamed blob oid={sb.oid} bytes changed between the "
-                        "hashing pass and the fill pass (the source is "
-                        "non-deterministic)"
-                    )
-                streamed.append(StoredBlob(
-                    oid=sb.oid, tid=sb.tid, size=sb.size, hash=sb.hash, data=data
-                ))
             self._types.extend(batch.new_types)
             for rec in batch.records:
                 self._objects[rec.oid] = rec

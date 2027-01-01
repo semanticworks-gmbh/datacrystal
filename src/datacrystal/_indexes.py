@@ -25,8 +25,8 @@ from datacrystal._errors import (
     UniqueViolationError,
 )
 from datacrystal._permissions import PERM_LEGACY_FILLS, VIEWER, WORLD, is_root
-from datacrystal._records import RefToken, decode_payload
-from datacrystal._storage.protocol import StorageBackend, StoredRecord
+from datacrystal._records import RefToken, decode_payload, encode_scalar_tree
+from datacrystal._storage.protocol import StoredRecord
 
 if TYPE_CHECKING:
     from _typeshed import SupportsRichComparison
@@ -34,43 +34,37 @@ if TYPE_CHECKING:
     from datacrystal._actors import Principal
 
 
-def _guard_temporal_comparable(field: str, new_key: object, existing_key: object) -> None:
-    """Reject a SortedIndex datetime field that mixes naive and aware values (#106, ADR-004 §4).
-
-    A mixed run would raise a bare ``TypeError`` deep in ``bisect``; this names it at the door.
-    Only ``datetime`` carries an offset, so other key types pass.
-    The incoming key is compared with one existing key, since a run shares one convention.
-    """
-    if (isinstance(new_key, _dt.datetime) and isinstance(existing_key, _dt.datetime)
-            and (new_key.tzinfo is None) != (existing_key.tzinfo is None)):
-        raise MixedTemporalIndexError(
-            f"SortedIndex field {field!r} mixes timezone-naive and timezone-aware "
-            "datetimes — they are not mutually orderable; store every value with "
-            "the same convention (aware, e.g. datetime.now(timezone.utc), is "
-            "recommended)"
-        )
-
-
 def _sorted_run(field: str, keys: Iterable[Any]) -> list[Any]:
     """Sort a sorted field's distinct non-None keys into its run (#106, ADR-004 §4).
 
     A naive-vs-aware datetime mix becomes a :class:`MixedTemporalIndexError`, not a bare
-    ``TypeError``. Used where the whole run is sorted at once: ``finalize_build``, cache ``load``.
+    ``TypeError``.
     """
     try:
         return sorted(keys)
     except TypeError as exc:
         raise MixedTemporalIndexError(
-            f"SortedIndex field {field!r} mixes timezone-naive and timezone-aware "
-            "datetimes — they are not mutually orderable; store every value with "
-            "the same convention (aware, e.g. datetime.now(timezone.utc), is "
-            "recommended)"
+            f"SortedIndex field {field!r} mixes values that are not mutually orderable, "
+            "such as numbers and strings, or timezone-naive and timezone-aware datetimes; "
+            "store every value with the same type and convention (for datetimes aware, e.g. "
+            "datetime.now(timezone.utc), is recommended)"
         ) from exc
     except _decimal.InvalidOperation as exc:
         raise ValueError(
             f"{field} is a SortedIndex field and cannot hold Decimal NaN: NaN is not "
             "orderable (use None for 'no value')"
         ) from exc
+
+
+# Keys nobody holds stay in a sorted run until this many of them, or an eighth of the run, are
+# there: taking one out moves half the run, so a commit would pay for the size of the class.
+_MIN_DEAD_KEYS = 32
+_DEAD_SHARE = 8
+
+
+def _same_key(old: object, new: object) -> bool:
+    """Report whether an update leaves an indexed value as it was, its type included."""
+    return type(old) is type(new) and old == new
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -134,12 +128,14 @@ class ClassIndexes:
     """All index structures for one entity class in one store."""
 
     __slots__ = (
-        "_building",
+        "_datetime_keys",
+        "_dead_keys",
         "_last_values",
         "_needs_lv_rebuild",
         "_unique_fields",
         "eq",
         "extent",
+        "fills",
         "list_fields",
         "sorted_fields",
         "sorted_keys",
@@ -160,33 +156,36 @@ class ClassIndexes:
         # range queries (>=/</between). A sorted field is also an eq field, so
         # point lookups answer from eq[field] unchanged.
         self.sorted_fields: frozenset[str] = frozenset(sorted_fields or ())
-        self.sorted_keys: dict[str, list[Any]] = {f: [] for f in (sorted_fields or ())}
-        # During the bulk lineage scan, insert() skips the per-key insort (which
-        # would be O(K^2) over K distinct keys) — finalize_build() sorts once.
-        self._building = False
+        # None: not in order, sorted_run() sorts at the next use. A bulk build starts like that (an
+        # insort per key would be O(K^2)), and a key of another type than the rest leads back to it.
+        self.sorted_keys: dict[str, list[Any] | None] = dict.fromkeys(self.sorted_fields)
+        # Keys in sorted_keys[field] that no object holds any more, so eq[field] lacks them.
+        self._dead_keys: dict[str, set[Any]] = {f: set() for f in (sorted_fields or ())}
+        # [naive, aware]: how many datetimes of each kind are keys of a sorted field. P1 asks at
+        # each commit, and finding a rare or absent kind among the keys costs the size of the class.
+        self._datetime_keys: dict[str, list[int]] = {f: [0, 0] for f in (sorted_fields or ())}
         self._unique_fields = frozenset(unique_fields)
         self._last_values: dict[int, dict[str, Any]] = {}
         # A cache load() defers the O(corpus) _last_values reconstruction to the
         # first write (#12 Design A): a read-only reopen never pays it. A from-
         # records build maintains the map incrementally, so this stays False.
         self._needs_lv_rebuild = False
+        # The defaults the postings hold for records without the field; dump() keeps them so
+        # that load() notices a default the code has replaced since.
+        self.fills: dict[str, Any] = {}
 
-    def begin_bulk(self) -> None:
-        """Enter bulk-build mode: ``insert()`` defers each sorted field's insort
-        (it would be O(K^2) over the lineage) to a single sort in
-        :meth:`finalize_build`.
-        """
-        self._building = True
+    def sorted_run(self, field: str) -> list[Any]:
+        """Return the keys of a ``SortedIndex`` field in order, sorted afresh if need be.
 
-    def finalize_build(self) -> None:
-        """After a bulk build, derive each sorted field's sorted run from its eq
-        keys in one O(K log K) sort (incremental updates after this insort).
+        Only a range and an ``order_by`` need the order, so a mix that has none raises
+        :class:`MixedTemporalIndexError` here: a durable commit and every other read go through,
+        the commit that repairs the mix included.
         """
-        for field in self.sorted_fields:
-            self.sorted_keys[field] = _sorted_run(
-                field, (k for k in self.eq[field] if not is_unordered(k))
-            )
-        self._building = False
+        run = self.sorted_keys[field]
+        if run is None:
+            run = _sorted_run(field, (k for k in self.eq[field] if not is_unordered(k)))
+            self.sorted_keys[field] = run
+        return run
 
     def _rebuild_last_values(self) -> None:
         """Reconstruct the per-oid un-index memory from the already-loaded postings
@@ -235,28 +234,72 @@ class ClassIndexes:
             if field in self.list_fields:
                 if value is None:
                     continue
-                postings_map = self.eq[field]
                 for elem in set(value):
-                    posting = postings_map.get(elem)
-                    if posting is not None:
-                        posting.discard(oid)
+                    self._discard_posting(oid, field, elem)
                 continue
-            eq_col = self.eq.get(field)  # None for a pure-Unique field (#12: no eq postings)
-            if eq_col is not None:
-                postings = eq_col.get(value)
-                if postings is not None:
-                    postings.discard(oid)
+            if field in self.eq:  # not a pure-Unique field (#12: no eq postings)
+                self._discard_posting(oid, field, value)
             if field in self._unique_fields and value is not None:
                 holder = self.unique[field]
                 if holder.get(value) == oid:
                     del holder[value]
 
+    def _discard_posting(self, oid: int, field: str, key: SupportsRichComparison | None) -> None:
+        """Take ``oid`` off ``key``, and drop a key that no object holds any more.
+
+        A leftover key would still be compared: one of another type raises in a range or an
+        ``order_by`` that a snapshot, whose index never held it, answers.
+        """
+        postings = self.eq[field].get(key)
+        if postings is None:
+            return
+        postings.discard(oid)
+        if not postings:
+            del self.eq[field][key]
+            self._count_datetime_key(field, key, -1)
+            run = self.sorted_keys.get(field)
+            if run is not None and not is_unordered(key):
+                dead = self._dead_keys[field]
+                dead.add(key)
+                if len(dead) > max(_MIN_DEAD_KEYS, len(run) // _DEAD_SHARE):
+                    self.drop_dead_keys(field)
+
+    def drop_dead_keys(self, field: str) -> bool:
+        """Take the keys nobody holds out of the sorted run; report whether there were any."""
+        dead = self._dead_keys[field]
+        if not dead:
+            return False
+        self.sorted_keys[field] = [key for key in self.sorted_run(field) if key not in dead]
+        dead.clear()
+        return True
+
+    def _count_datetime_key(self, field: str, key: object, step: int) -> None:
+        if isinstance(key, _dt.datetime) and field in self._datetime_keys:
+            self._datetime_keys[field][key.tzinfo is not None] += step
+
+    def datetime_conventions(self, field: str) -> set[bool]:
+        """Return which datetimes a ``SortedIndex`` field holds: ``True`` aware, ``False`` naive."""
+        return {aware for aware in (False, True) if self._datetime_keys[field][aware]}
+
+    def holds_datetime_outside(self, field: str, aware: bool, leaving: BitMap64) -> bool:
+        """Report whether an object that is not in ``leaving`` holds such a datetime.
+
+        It ends at the first one, so it passes at most as many datetimes as ``leaving`` has objects.
+        """
+        return aware in self.datetime_conventions(field) and any(
+            isinstance(key, _dt.datetime) and (key.tzinfo is not None) == aware
+            and not holders.issubset(leaving)
+            for key, holders in self.eq[field].items()
+        )
+
     def insert(self, oid: int, values: dict[str, Any]) -> None:
         if self._needs_lv_rebuild:  # first write after a cache load (#12)
             self._rebuild_last_values()
         old = self._last_values.pop(oid, None)
+        changed = values
         if old is not None:
-            self._unindex(oid, old)
+            changed = {f: v for f, v in values.items() if f not in old or not _same_key(old[f], v)}
+            self._unindex(oid, {f: old[f] for f in changed if f in old})
         self.extent.add(oid)
         # Snapshot the indexed values into the last_values memory. A list field
         # carries a mutable PersistentList shared with the live entity, so we
@@ -265,11 +308,14 @@ class ClassIndexes:
         snapshot: dict[str, Any] = {}
         for field, value in values.items():
             if field in self.list_fields:
-                self._index_list_field(oid, field, value)
                 snapshot[field] = None if value is None else list(value)
             else:
-                self._index_scalar_field(oid, field, value)
                 snapshot[field] = value
+        for field, value in changed.items():
+            if field in self.list_fields:
+                self._index_list_field(oid, field, value)
+            else:
+                self._index_scalar_field(oid, field, value)
         self._last_values[oid] = snapshot
 
     def _index_list_field(self, oid: int, field: str, value: list[Any] | None) -> None:
@@ -291,6 +337,7 @@ class ClassIndexes:
             postings = eq_col.get(value)
             if postings is None:
                 self._enter_sorted_run(field, value)
+                self._count_datetime_key(field, value, 1)
                 postings = BitMap64()
                 eq_col[value] = postings
             postings.add(oid)
@@ -299,16 +346,19 @@ class ClassIndexes:
 
     def _enter_sorted_run(self, field: str, value: SupportsRichComparison | None) -> None:
         # a new key on a sorted field enters the sorted run (None and NaN never do: a NaN
-        # compares False with every key, so one in the run would misplace the bisect);
-        # a bulk build defers the insort to finalize_build() (O(K^2) → one sort).
-        # A datetime field mixing naive and aware values is rejected before
-        # insort's comparison fails (#106 / ADR-004 §4).
-        if field not in self.sorted_fields or value is None or is_unordered(value) or self._building:
+        # compares False with every key, so one in the run would misplace the bisect)
+        run = self.sorted_keys.get(field)
+        if run is None or value is None or is_unordered(value):
             return
-        run = self.sorted_keys[field]
-        if run:
-            _guard_temporal_comparable(field, value, run[0])
-        insort(run, value)
+        dead = self._dead_keys[field]
+        if value in dead:
+            dead.remove(value)  # still in the run
+            return
+        try:
+            insort(run, value)
+        except TypeError:  # another type than a key that is there, perhaps one nobody holds any more
+            self.sorted_keys[field] = None
+            dead.clear()
 
     def remove(self, oid: int) -> None:
         """Un-index a committed delete (ADR-003) from the index's own
@@ -344,12 +394,15 @@ class ClassIndexes:
             "unique": [[f, list(holders.items())] for f, holders in self.unique.items()],
             "list_fields": sorted(self.list_fields),
             "sorted_fields": sorted(self.sorted_fields),
+            "fills": _fingerprint_of_fills(self.fills),
         }
 
     @classmethod
-    def load(cls, blob: dict[str, Any], ti: TypeInfo) -> ClassIndexes | None:
+    def load(cls, blob: dict[str, Any], ti: TypeInfo,
+             lineage: list[tuple[int, list[str]]]) -> ClassIndexes | None:
         """Rebuild from a cached ``dump()`` — but ONLY if the cached index
-        surface still matches the live class's markers (else ``None`` → the
+        surface still matches the live class's markers and the defaults it
+        fills into old records (else ``None`` → the
         caller rebuilds from records; the cache is never authoritative). The
         sorted runs reconstruct from the postings here; the ``_last_values``
         un-index memory is deferred to the first write (a read-only reopen never
@@ -366,18 +419,20 @@ class ClassIndexes:
                 or sorted(list_fields) != sorted(s.name for s in ti.specs if s.multivalued)
                 or sorted(sorted_fields) != sorted(s.name for s in ti.specs if s.sorted)):
             return None  # the code's index markers changed → rebuild
+        fills = _lineage_fills(ti, lineage)
+        fingerprint = _fingerprint_of_fills(fills)
+        if fingerprint is None or fingerprint != blob["fills"]:
+            return None  # the code's defaults changed → rebuild
         ci = cls(eq_names, unique, list_fields, sorted_fields)
+        ci.fills = fills
         ci.extent = BitMap64.deserialize(blob["extent"])
         for field, posts in blob["eq"]:
             col = ci.eq[field]
             for key, bm_bytes in posts:
                 col[key] = BitMap64.deserialize(bm_bytes)
+                ci._count_datetime_key(field, key, 1)
         for field, items in blob["unique"]:
             ci.unique[field] = dict(items)
-        for field in ci.sorted_fields:
-            ci.sorted_keys[field] = _sorted_run(
-                field, (k for k in ci.eq[field] if not is_unordered(k))
-            )
         # Defer the O(corpus) _last_values reconstruction to the first write (#12
         # Design A): a read-only reopen never pays it; the first insert()/remove()
         # rebuilds it from these postings + the unique map.
@@ -437,6 +492,27 @@ def _schema_evolution_fill(
     return fill, colliding
 
 
+def _lineage_fills(ti: TypeInfo, lineage: list[tuple[int, list[str]]]) -> dict[str, Any]:
+    """Return every default the code would fill now into records of the lineage's old shapes."""
+    maintained = _maintained_fields(ti)
+    fills: dict[str, Any] = {}
+    for _cid, persisted in lineage:
+        fills.update(_schema_evolution_fill(ti, persisted, maintained, frozenset())[0])
+    return fills
+
+
+def _fingerprint_of_fills(fills: dict[str, Any]) -> bytes | None:
+    """Return the encoded fills, or ``None`` (never trust the cache) if one cannot be stored.
+
+    Comparing values, not code, also covers a ``default_factory``; one that gives another value
+    at each call, such as ``datetime.now``, therefore rebuilds at each open.
+    """
+    try:
+        return encode_scalar_tree(sorted(fills.items()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def build_class_indexes(
     ti: TypeInfo,
     lineage: list[tuple[int, list[str]]],
@@ -455,7 +531,6 @@ def build_class_indexes(
     list_fields = [s.name for s in specs if s.multivalued]
     sorted_fields = [s.name for s in specs if s.sorted]
     ci = ClassIndexes(eq_fields, list(unique), list_fields, sorted_fields)
-    ci.begin_bulk()  # defer the sorted-run insort to one sort at the end
     for cid, persisted in lineage:
         if not maintained:
             for rec in scan_type(cid):
@@ -463,6 +538,7 @@ def build_class_indexes(
             continue
         position = {n: persisted.index(n) for n in maintained if n in persisted}
         fill, colliding = _schema_evolution_fill(ti, persisted, maintained, unique)
+        ci.fills.update(fill)
         for rec in scan_type(cid):
             if colliding is not None:
                 raise SchemaMismatchError(
@@ -474,7 +550,6 @@ def build_class_indexes(
             entry = {name: values[pos] for name, pos in position.items()}
             entry.update(fill)
             ci.insert(rec.oid, entry)
-    ci.finalize_build()  # one O(K log K) sort of each sorted run
     return ci
 
 
@@ -502,12 +577,12 @@ class IndexManager:
     global reverse-reference index, #20).
     """
 
-    def __init__(self, backend: StorageBackend,
+    def __init__(self, scan_type: Callable[[int], Iterable[StoredRecord]],
                  lineage_for: Callable[[TypeInfo], list[tuple[int, list[str]]]],
                  all_cids: Callable[[], Iterable[int]],
                  cache_blobs: dict[str, Any] | None = None,
                  reverse_blob: dict[str, Any] | None = None) -> None:
-        self._backend = backend
+        self._scan_type = scan_type
         self._lineage_for = lineage_for
         self._all_cids = all_cids
         self._by_cls: dict[type, ClassIndexes] = {}
@@ -535,13 +610,14 @@ class IndexManager:
     def ensure(self, ti: TypeInfo) -> ClassIndexes:
         ci = self._by_cls.get(ti.cls)
         if ci is None:
+            lineage = self._lineage_for(ti)
             if self._cache_blobs is not None:
                 blob = self._cache_blobs.get(ti.typename)
                 if blob is not None:
-                    ci = ClassIndexes.load(blob, ti)  # None if the markers changed
+                    # None if the markers or the filled defaults changed
+                    ci = ClassIndexes.load(blob, ti, lineage)
             if ci is None:
-                ci = build_class_indexes(ti, self._lineage_for(ti),
-                                         self._backend.scan_type)
+                ci = build_class_indexes(ti, lineage, self._scan_type)
             self._by_cls[ti.cls] = ci
         return ci
 
@@ -589,43 +665,69 @@ class IndexManager:
                     )
                 seen[key] = oid
 
-    def check_sorted_temporal(
-        self, entries: list[tuple[int, TypeInfo, dict[str, Any]]]
-    ) -> None:
-        """P1 validation: a SortedIndex datetime field may not mix naive and aware values (#106).
+    def check_hashable(self, entries: list[tuple[int, TypeInfo, dict[str, Any]]]) -> None:
+        """P1 validation: an indexed field holds only what can be a key again after a reload.
 
-        Raising before the TID is allocated keeps the sequence gapless (invariant 5) and never
-        half-mutates the live index.
-        It checks the batch against itself and against built indexes, without forcing a build;
-        an unbuilt index carries the same guard in ``finalize_build``.
+        A value that cannot would make every later build of the class's index raise, and with it
+        each query and, if the class has a ``Unique`` field, each commit, the repairing one too.
         """
-        first: dict[tuple[type, str], Any] = {}  # one already-seen key per field
         for _oid, ti, values in entries:
-            sorted_fields = [s.name for s in ti.specs if s.sorted]
-            if not sorted_fields:
-                continue
-            ci = self._by_cls.get(ti.cls)  # only an already-built index — never build
-            for field in sorted_fields:
+            multivalued = {s.name for s in ti.specs if s.multivalued}
+            for field, value in values.items():
+                try:
+                    keys = value if field in multivalued and value is not None else (value,)
+                    for key in keys:
+                        hash(list(key) if isinstance(key, tuple) else key)  # a tuple loads as a list
+                except TypeError as exc:
+                    raise TypeError(
+                        f"{ti.cls.__name__}.{field} is an indexed field and cannot hold "
+                        f"{value!r}: an index key has to be a hashable scalar"
+                    ) from exc
+
+    def check_sorted_temporal(
+        self, entries: list[tuple[int, TypeInfo, dict[str, Any]]], deleted: Iterable[int] = ()
+    ) -> None:
+        """P1 validation: no commit starts a naive/aware datetime mix in a SortedIndex field (#106).
+
+        Raising before the TID is allocated keeps the sequence gapless (invariant 5).
+        A mix can already be stored, by a commit before the class was read or from before the field
+        was a ``SortedIndex``; its objects stay editable, or nobody could repair it.
+        An index is built here only if the commit itself has both, to tell such a stored mix.
+        """
+        written: dict[tuple[type, str], tuple[TypeInfo, set[bool]]] = {}
+        for _oid, ti, values in entries:
+            for field in (s.name for s in ti.specs if s.sorted):
                 value = values.get(field)
                 if isinstance(value, _decimal.Decimal) and value.is_nan():
                     raise ValueError(
                         f"{ti.cls.__name__}.{field} is a SortedIndex field and cannot "
                         "hold Decimal NaN: NaN is not orderable (use None for 'no value')"
                     )
-                if not isinstance(value, _dt.datetime):
-                    continue
-                key = (ti.cls, field)
-                existing = first.get(key)
-                if existing is None and ci is not None:
-                    run = ci.sorted_keys.get(field)
-                    if run:
-                        existing = run[0]
-                if existing is not None:
-                    _guard_temporal_comparable(
-                        f"{ti.cls.__name__}.{field}", value, existing
-                    )
-                else:
-                    first[key] = value
+                if isinstance(value, _dt.datetime):
+                    written.setdefault((ti.cls, field), (ti, set()))[1].add(
+                        value.tzinfo is not None)
+        for (cls, field), (ti, conventions) in written.items():
+            both = len(conventions) > 1
+            ci = self.ensure(ti) if both else self._by_cls.get(cls)
+            if ci is None or conventions <= ci.datetime_conventions(field):
+                continue
+            leaving = BitMap64([*(oid for oid, _, _ in entries), *deleted])
+            if both or ci.holds_datetime_outside(field, True not in conventions, leaving):
+                raise MixedTemporalIndexError(
+                    f"SortedIndex field '{cls.__name__}.{field}' mixes timezone-naive and "
+                    "timezone-aware datetimes — they are not mutually orderable; store every value "
+                    "with the same convention (aware, e.g. datetime.now(timezone.utc), is "
+                    "recommended)"
+                )
+
+    def forget(self) -> None:
+        """Drop every index, cached ones included: the next use builds it from the records."""
+        self._by_cls.clear()
+        self._cache_blobs = None
+        self._reverse = None
+        self._reverse_refs = {}
+        self._reverse_blob = None
+        self._reverse_refs_dirty = False
 
     def _invalidate_stale_blob(self, ti: TypeInfo) -> None:
         """Drop the boot-loaded cache blob for a class whose records changed before its build (#71).
@@ -646,8 +748,10 @@ class IndexManager:
             if ci is None:
                 self._invalidate_stale_blob(ti)  # #71: don't let ensure() load a pre-commit blob
                 continue  # not built yet; a later build scans these records
-            maintained = set(_maintained_fields(ti))  # eq fields + unique fields
-            ci.insert(oid, {f: v for f, v in values.items() if f in maintained})
+            if values:
+                ci.insert(oid, values)
+            else:
+                ci.extent.add(oid)  # no indexed field, but count() and query() use the extent
 
     def apply_deletes(self, deletes: list[tuple[int, TypeInfo]]) -> None:
         """P3: drop committed deletions from every already-built index
@@ -685,7 +789,7 @@ class IndexManager:
         rev: dict[int, BitMap64] = {}
         refs: dict[int, BitMap64] = {}
         for cid in self._all_cids():
-            for rec in self._backend.scan_type(cid):
+            for rec in self._scan_type(cid):
                 targets = harvest_ref_oids(decode_payload(rec.payload))
                 if targets:
                     refs[rec.oid] = BitMap64(targets)
@@ -778,19 +882,28 @@ def _range_slice(
     acc = BitMap64()
     if value is None or is_unordered(value):
         return acc
-    keys = ci.sorted_keys[field]
+    try:
+        keys = _keys_in_range(ci.sorted_run(field), op, value)
+    except (TypeError, _decimal.InvalidOperation):  # a Decimal NaN bound compares with no key
+        if not ci.drop_dead_keys(field):
+            raise  # a key that an object holds has another type
+        keys = _keys_in_range(ci.sorted_run(field), op, value)
     postings = ci.eq[field]
-    if op == ">=":
-        lo, hi = bisect_left(keys, value), len(keys)
-    elif op == ">":
-        lo, hi = bisect_right(keys, value), len(keys)
-    elif op == "<=":
-        lo, hi = 0, bisect_right(keys, value)
-    else:  # "<"
-        lo, hi = 0, bisect_left(keys, value)
-    for key in keys[lo:hi]:
-        acc |= postings[key]
+    for key in keys:
+        holders = postings.get(key)
+        if holders is not None:
+            acc |= holders
     return acc
+
+
+def _keys_in_range(run: list[Any], op: str, value: SupportsRichComparison) -> list[Any]:
+    if op == ">=":
+        return run[bisect_left(run, value):]
+    if op == ">":
+        return run[bisect_right(run, value):]
+    if op == "<=":
+        return run[:bisect_right(run, value)]
+    return run[:bisect_left(run, value)]  # "<"
 
 
 def readable_bitmap(p: Principal, ci: ClassIndexes) -> BitMap64 | None:
@@ -994,6 +1107,9 @@ def _unordered_tail(postings: dict[Any, BitMap64], matched: BitMap64) -> BitMap6
     return tail & matched
 
 
+_NOBODY = BitMap64()  # the holders of a key that is still in a sorted run but in no object
+
+
 def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
                     descending: bool) -> list[int]:
     """Order ``matched`` OIDs by an **indexed** ``field`` straight from its postings (#25).
@@ -1004,14 +1120,14 @@ def order_via_index(ci: ClassIndexes, matched: BitMap64, field: str,
     """
     postings = ci.eq[field]
     if field in ci.sorted_fields:
-        keys = list(ci.sorted_keys[field])
+        keys = list(ci.sorted_run(field))
         if descending:
             keys.reverse()
     else:
         keys = sorted((k for k in postings if not is_unordered(k)), reverse=descending)
     out: list[int] = []
     for key in keys:
-        out.extend(postings[key] & matched)
+        out.extend(postings.get(key, _NOBODY) & matched)
     out.extend(_unordered_tail(postings, matched))
     return out
 
@@ -1030,13 +1146,13 @@ def windowed_index_order(ci: ClassIndexes, matched: BitMap64, field: str,
     stop = offset + limit
     postings = ci.eq[field]
     if field in ci.sorted_fields:
-        keys: Iterator[Any] = (reversed(ci.sorted_keys[field]) if descending
-                               else iter(ci.sorted_keys[field]))
+        keys: Iterator[Any] = (reversed(ci.sorted_run(field)) if descending
+                               else iter(ci.sorted_run(field)))
     else:
         keys = iter(sorted((k for k in postings if not is_unordered(k)), reverse=descending))
     out: list[int] = []
     for key in keys:
-        out.extend(postings[key] & matched)
+        out.extend(postings.get(key, _NOBODY) & matched)
         if len(out) >= stop:
             return out[offset:stop]
     out.extend(_unordered_tail(postings, matched))  # reached only if the window needs them

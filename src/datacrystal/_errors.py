@@ -128,12 +128,12 @@ class CorruptRecordError(DataCrystalError):
 
 
 class MixedTemporalIndexError(DataCrystalError):
-    """A SortedIndex datetime field holds both timezone-naive and timezone-aware values (#106,
-    ADR-004 section 4).
+    """A SortedIndex field mixes values that Python cannot order (#106, ADR-004 section 4).
 
-    Python cannot compare the two, so the mix is rejected at insert or build instead of raising a
-    bare ``TypeError`` in ``bisect``.
-    Pick one convention per field; storing every timestamp aware is recommended.
+    A commit that starts a mix of timezone-naive and timezone-aware datetimes is refused; any other
+    mix, such as ``int`` and ``str``, is stored. A stored mix raises at a range or an ``order_by``
+    on the field, and its objects stay editable.
+    Pick one type and convention per field; storing every timestamp aware is recommended.
     """
 
 

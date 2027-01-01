@@ -43,3 +43,7 @@ the engine-owning `boot()` at open).
   is durable. Documented in the GUIDE.
 - The protocol stays small (5 methods + the view); the punted custom log
   (ROADMAP 14) can implement the view over its checkpoint + footer chain.
+
+## Amendment (2026-12-31): owner reads during an async commit
+
+The owner's reads use a view as well while an async commit's P2 runs, because the shared connection would show them its uncommitted rows ([ADR-001](ADR-001-concurrency-contract.md) has the details).
