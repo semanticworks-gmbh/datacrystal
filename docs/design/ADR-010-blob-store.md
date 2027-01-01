@@ -25,19 +25,21 @@ As files, a backup copies only the small store file and links the blobs, and res
   It raises `BlobsInUseError` while an older snapshot, stream or backup is open; try again later.
 - **Missing files:** reading one raises `BlobMissingError`, and a store file without its `blobs/`, or the reverse, does not open.
 
-**Backup:** every few minutes if `store.last_tid` has changed, and once a day in any case, or old backups never expire.
+**Backup:** every few minutes if `store.last_tid` is not the number the last uploaded `backup()` returned, and once a day in any case, or old backups never expire.
+Runs must never overlap: if files vanish while restic reads them, it can report success for an incomplete backup.
 
 1. Delete an old `/data/staging` (same disk as the store), then call `store.backup("/data/staging")` in a thread; commits go on.
 2. Run `restic backup --ignore-inode --host <store> /data/staging`, then delete `/data/staging`.
+3. Once a day, in a separate job: `restic forget --group-by '' --keep-within 30d`, then `restic prune --max-unused 0`.
 
 **Restore:** if a step fails, do not start the pod, because it could begin with an empty store.
 
 1. Stop the pod, and choose a backup with `restic snapshots`.
 2. `rm -rf /data/store.part && restic restore <id>:/data/staging --target /data/store.part && sync`
-3. Move an old `/data/store` aside, then `mv /data/store.part /data/store`.
+3. Move an old `/data/store` aside, then `mv -T /data/store.part /data/store`; it fails if a pod has started too early.
 4. Start the pod, and delete again what was deleted after that backup.
 
-**Deleting for good:** delete the record, commit, sweep; the document is gone when the backups from before have expired.
+**Deleting for good:** delete the record, commit, sweep; the document is gone when the backups from before have expired and were pruned.
 A single blob file can be removed from all backups at once with `restic rewrite` ([steps](SPIKE-blob-store.md#remove-one-blob-from-all-backups-at-once)).
 
 ## Price

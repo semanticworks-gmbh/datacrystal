@@ -11,7 +11,7 @@
 7. Expiry counts from the newest backup, so an idle store still needs one backup a day.
 8. The simple form replaces the earlier restore command, backup folder names and clean-up rules.
 9. Not tested: real S3, Kubernetes, a replicated disk, a real power loss.
-10. The prototype is throwaway code, and nobody else has reviewed its backup part.
+10. The prototype is throwaway code; a second check attacked its backup part and found two gaps in it (below).
 
 **[M]** is measured, **[C]** calculated or read from code or documentation, **[A]** assumed.
 The machine was shared and busy, so timings are rough.
@@ -33,6 +33,10 @@ It is about 25 lines in the prototype.
 
 - An existing target is refused.
   A killed backup leaves only `.part`, and the next call removes it [M].
+- **Gap:** two calls for the same directory at the same time can break each other.
+  In a forced order one returned success, and 240 of 300 documents in the directory had no blob file [M].
+- **Gap:** on a full disk the call raises, but its `.part` keeps the space, and the store's next commit failed until `.part` was removed [M].
+  No committed document was lost.
 - A sweep in the store cannot damage the backup directory, nor the other way round [M].
 - It works the same for stores with blobs inside SQLite [M].
 - A missing blob file stops the backup, and no directory appears [M].
@@ -93,6 +97,9 @@ Linux container, restic 0.20.0, S3 server on the same machine; real S3 adds netw
   `restic check --read-data` found no error in five repositories.
 - With the S3 server away for 20 s, the upload went on by itself.
 - A restore was killed 25 times: every directory with the real name was complete.
+- A second check used its own scripts: 77 pods killed, 28 disks lost and restored, 8 pods started too early, an old copy writing into the same repository.
+  All 256 uploads that reported success were restored, and 315,930 documents compared: 0 differences [M].
+- 445 backups made while `move_blobs_out()` ran were all complete [M].
 
 ### Format and tool
 
@@ -111,8 +118,14 @@ Linux container, restic 0.20.0, S3 server on the same machine; real S3 adds netw
 **Backup job**
 
 - Use one repository per store, a fixed `--host`, always the same staging path, and `--retry-lock 5m`.
-- Keep by time: `restic forget --keep-within 30d --prune`.
-  Run it in one separate job, for example once a day.
+- **Never let two runs overlap**, also not after a restart of the app while restic still runs.
+  With the staging directory deleted during the upload, restic ended with exit code 0 in 19 of 40 runs, and none of these 19 backups could be restored and opened [M].
+- Compare `store.last_tid` with the TID that the last uploaded `backup()` returned.
+  Reading `last_tid` after the upload skips commits made in between.
+- Keep by time, in one separate job, for example once a day: `restic forget --group-by '' --keep-within 30d`, then `restic prune --max-unused 0`.
+  Without `--group-by ''`, backups under an old host name never expire [M].
+  Without `--max-unused 0`, prune left the bytes of deleted documents readable in the repository [M].
+  `forget --prune` is not enough, because it does not prune when no backup expires [M].
 - **Make one backup a day even when nothing has changed.**
   restic counts the 30 days from the newest backup.
   A store idle since a deletion 60 days ago kept the deleted blob after `forget`; after one more backup, `forget` removed it [M].
@@ -129,11 +142,12 @@ Linux container, restic 0.20.0, S3 server on the same machine; real S3 adds netw
 rm -rf /data/store.part
 restic restore "$ID:/data/staging" --target /data/store.part
 sync
-mv /data/store.part /data/store
+mv -T /data/store.part /data/store
 ```
 
 - `/data` is the mounted disk.
-  `/data/store` must not exist yet, otherwise `mv` puts the restored directory inside it.
+  If a pod has already created `/data/store`, `mv -T` fails.
+  Without `-T`, `mv` puts the restored directory inside it, reports success, and the store opens empty [M].
 - Any error must stop the pod.
   Creating a store for a new organization is its own explicit step; "no backup found" must never lead to an empty store.
 - With S3 away, restic was still trying after 25 s, and the pod waits [M].
@@ -149,7 +163,7 @@ mv /data/store.part /data/store
    Every replaced version has its own name.
 2. Delete the record, commit, sweep.
    Wait until no backup is running, and delete the staging directory.
-3. `restic rewrite --forget --exclude '*<file name>'`, then `restic prune`.
+3. `restic rewrite --forget --exclude '*<file name>'`, then `restic prune --max-unused 0`.
 
 - The file is then in no backup, and the old backups still open.
   Only that document raises `BlobMissingError` [M].
@@ -170,6 +184,11 @@ These came out of five earlier rounds of attack on the files themselves.
 - Opening is refused when `blobs/` holds blobs and there is no store file, whether a log lies there or not; when the store names files and `blobs/` is missing; and when `blobs/` is a link or on another disk.
 - The first open with `blobs="files"` stamps format 3.
   The store remembers the setting, so later opens do not need the option.
+
+**Backup**
+
+- One `backup()` at a time per store; a second call waits or raises.
+- Remove `.part` when the call fails.
 
 **Commit**
 
@@ -269,8 +288,6 @@ Needed only if blobs live on S3 or in another place that copies of a store share
 ## Not tested
 
 - Real S3, Kubernetes, a replicated disk, a real power loss, XFS, x86, Windows.
-- A full disk during the copy.
-  By design it raises, and only `.part` stays.
 - restic over months with thousands of backups, and several GB of blobs in the backup rounds.
 - `secure_delete` with large blobs inside SQLite; it will write more.
 
