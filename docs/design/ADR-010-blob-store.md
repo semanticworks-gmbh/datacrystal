@@ -3,7 +3,8 @@
 Status: **Proposed (owner decision pending)**, 2027-01-01.
 Number 009 is taken by the draft on index rows, which is on its own branch; the two do not depend on each other.
 This ADR would amend [ADR-007](ADR-007-blob-fields.md) and invariant 4, and grow the storage layer, which needs an ADR ([ADR-002](ADR-002-storage-read-views.md)).
-Nothing is built in the engine; a throwaway prototype was attacked in four rounds.
+Nothing is built in the engine; a throwaway prototype was attacked in five rounds.
+The last one found the points marked **[after the prototype]**: they are decided here, and the prototype does not have them.
 **Evidence, measurements and what was not tested: [SPIKE-blob-store.md](SPIKE-blob-store.md).**
 
 ## Context
@@ -41,6 +42,7 @@ The plan is: one store and one writer per organization, on a replicated disk per
    ```
 
    `read_blob(name)` returns the bytes of one blob from the same backup folder, or `None`.
+   If blobs are missing, the error names all of them, not only the first **[after the prototype]**.
    `without` holds the names that procedure 3 has deleted since; any other missing blob is an error.
 4. Open the store in a script and delete again what was deleted since that backup.
    This includes the records of the blobs in `lacking`; the next backup fails until they are gone.
@@ -63,15 +65,20 @@ If the *same* disk is attached to another node, none of this is needed.
 
 ## Procedure 3: delete one document for good
 
-Before: no old copy of the store is left (procedure 2, step 5), because it would still have the document.
+Before: no old copy of the store is left, because it would still have the document.
+That means the old directory of a move (procedure 2, step 5) and `<path>/replaced-<random>` of a restore.
 
 1. Note the name of this one blob, `name = doc.scan.file_name`, in a record of your own.
    Delete the document and commit both together, so a crash cannot lose the name.
+   Do the same each time a file is *replaced* and the old version must go: every version has a name of its own, and only noted names are deleted.
 2. Call `sweep_blobs()`.
    If it raises `BlobsInUseError`, wait a moment and try again.
 3. If `store.uses_blob(name)` is true, another record has the same blob: stop here.
-4. Delete `<folder>/blobs/<name>` in **every** backup folder in S3, with its old object versions.
-5. Keep the name for `without` in procedure 1 until the last backup from before today is gone; then delete the note.
+4. **Make a new backup now.**
+   Otherwise the newest backup still has the record but lacks its blob, and the note of step 1 is only on this disk.
+5. Delete `<folder>/blobs/<name>` in **every** backup folder in S3, with its old object versions.
+   A backup from before `move_blobs_out()` has the bytes inside its store file: delete that backup as a whole.
+6. Keep the name for `without` in procedure 1 until the last backup from before today is gone; then delete the note.
 
 **Never delete in S3 what a sweep has removed in general.**
 A sweep removes all unused blobs, also of documents that were deleted by mistake and that only the backup still has.
@@ -93,7 +100,7 @@ Older backups lack this one blob on purpose, and still hold the text of the reco
   It is visible in the name, so whoever sees the names can check whether a known document is there.
 - **Opening is refused, before SQLite creates any file,** when
   - `restore.unfinished` is there
-  - `blobs/` holds blobs, but there is no store file
+  - `blobs/` holds blobs, but there is no store file, whether a log lies there or not **[after the prototype]**
   - the store file is a fresh backup, and a log (`-wal`) of another store file lies beside it
 - It is also refused when `blobs/` is a link or on another disk, or when the store names blob files and `blobs/` is missing.
 - After the first `blobs="files"` the store remembers it, and a plain `open` is enough.
@@ -161,18 +168,21 @@ with store.backup(aside) as b:     # b.folder, b.blobs
 - **Run it in a thread of its own.**
   It reads through its own snapshot, so the owner thread goes on committing; on the owner thread it would stop the service for the whole upload.
 - While it is open, a sweep that would need older blobs raises.
-- A second `backup` of the same store is refused while one is open, so the clean-up never runs beside an upload.
+- A second `backup` of the same store is refused while one is open.
+  If the store is closed during an upload, the next open starts a new folder (below), so the clean-up never runs beside an upload in the same folder.
+- Step 3 needs the blob names of every store file that is kept: save `b.blobs` beside each store file.
   A separate clean-up job, or `sync --delete`, would break published backups.
 - The store file is published last, so a published backup is complete, also after a kill.
 
 **The backup folder** has a random name.
-An open store keeps the name in memory only; a clean close writes it to `backup-folder`, together with the inode of `data.sqlite` and the number of the file system.
+An open store keeps the name in memory only; a clean close, **with no backup running [after the prototype]**, writes it to `backup-folder`, together with the inode of `data.sqlite` and the number of the file system.
 
 | What happened | Folder |
 |---|---|
 | clean close, then open, also on another node with the same disk | the same |
 | file copy (`cp`, `rsync`), `restore_store`, copy of a running store | a new one |
 | kill, crash, forced takeover of the disk | a new one |
+| close while a backup still uploads | a new one; the old upload must not publish into a folder that another pod uses |
 
 - A new folder costs one full upload.
   So a pod should close its store when it is told to stop; the lifespan of `datacrystal[web]` does.
@@ -247,7 +257,7 @@ By [PROVING.md](PROVING.md), each with its removal check:
 | **BLOB-2** No sweep takes a file that a record, an open view, a stream or a running backup needs | yes | the model and its replay on the engine; random histories; a sweep during an async commit; the web pool |
 | **BLOB-3** A whole read returns the bytes of the descriptor or raises | yes | flipped, shortened, missing and swapped files |
 | **BLOB-4** What a sweep or `move_blobs_out` reports as deleted is in no file of the store, and stays gone | yes | a search for the bytes in all files, with blobs from 60 bytes on; the order of system calls; a kill in the middle |
-| **BLOB-5** A published backup lacks nothing but the names deleted for good, whatever old copies do | yes | the model with old copies that run backups; the table of backup folders above, on ext4 and XFS |
+| **BLOB-5** A published backup lacks nothing but the names deleted for good, whatever old copies do | yes | the model with old copies that run backups, and with a close during a backup; the table of backup folders above, on ext4 and XFS |
 | **BLOB-6** A directory opens either with the whole restored store or not at all | yes | SIGKILL at each step of the command, with a start after each; early starts before it |
 
 The query, permission and blob tests also run on a store with files.

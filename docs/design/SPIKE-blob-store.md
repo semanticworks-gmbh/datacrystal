@@ -2,7 +2,7 @@
 
 **Status:** evidence for [ADR-010](ADR-010-blob-store.md), which is proposed; nothing here is built in the engine.
 **Date:** 2027-01-01.
-**Method:** a throwaway prototype on commit b83b740, four rounds; after each of them somebody else attacked the prototype and the text with real stores.
+**Method:** a throwaway prototype on commit b83b740, five rounds; after each of them somebody else attacked the prototype and the text with real stores.
 S3 was always a directory.
 
 **[M]** is measured, **[C]** calculated or read from the code or SQLite's documentation, **[A]** assumed.
@@ -15,6 +15,23 @@ The machine was shared and busy (load 13 to 20, in the containers up to 90), so 
 | 1, 2 | with a blob directory anywhere, old copies of a store could delete blobs of the new one | the blobs belong to the store directory |
 | 3 | after a killed sweep, the next one reported success although a power loss could bring a file back | the first sweep after an open syncs all blob directories |
 | 4 | five false promises, listed below | this version |
+| 5 | one way to an incomplete backup, and gaps in the steps to delete a document for good | corrected in the ADR only, see the next section |
+
+### Round 5, found in this version
+
+The prototype was not changed after this round; the ADR marks these rules with **[after the prototype]**.
+
+| Found [M] | Consequence |
+|---|---|
+| A store closed while its backup thread still uploads handed its folder to the next pod. The clean-up of the old job deleted a blob the new job had uploaded but not yet published: 2 of 524 backups were incomplete, with restarts about once per second | `backup-folder` is not written while a backup runs. With this, 0 of 144 backups were incomplete, and the 120 tests pass |
+| After a deletion for good, the newest backup could be restored only by adding the missing names one by one | a new backup before the deletion in S3, and an error that names all missing blobs |
+| Replaced versions of a document, and backups from before `move_blobs_out()`, kept the bytes without a message | both are named in procedure 3 |
+| With a leftover log but no store file, the store opened empty, and a sweep deleted 5 of 5 blobs | opening is refused whether a log is there or not; the 120 tests pass with this |
+
+What held: 59 restores with 89 kills of the command, all complete; two runs of 80 s with 73 kills and 509 backups, none incomplete; no bytes of deleted small blobs in any file.
+The step "close while a backup runs" is still missing in the model.
+
+### Round 4
 
 **The five points of round 4** [M], each now a test:
 
