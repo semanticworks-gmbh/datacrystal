@@ -38,6 +38,11 @@ purely **additive** surface — the v0.1.0 freeze is never broken. PyPI publicat
 
 ### Fixed
 
+- A `dc.BlobHandle` of another store can no longer be committed as if its blob were here.
+  Before, only its descriptor was written, and after a reopen the field returned the bytes of a different blob that has the same OID in this store, without an error.
+  `commit()` and `open_blob()` now raise `ValueError` unless the store holds exactly that blob, and take no TID; to copy the blob, assign `handle.bytes()`.
+  A handle kept across a reopen of the same store still works.
+  In a store that already has such a record, `handle.bytes()` raises `CorruptRecordError` instead of returning the wrong bytes; `open_blob()` cannot tell there, because it does not check a stream.
 - An in-place change of a list or dict is no longer lost when its argument commits the store half way: `extend`, `+=`, a slice assignment, `update` and `|=` with an iterable that commits, and `sort` with a key that commits.
   The same holds for a single value, set in a container or assigned to a field, that is a list whose iteration commits.
   Before, the rest of the change stayed in memory only, and the `sort` left an empty list in the store.
