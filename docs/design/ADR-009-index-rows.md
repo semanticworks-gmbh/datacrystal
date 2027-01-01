@@ -5,13 +5,14 @@ It would amend invariant 11 and [ADR-005](ADR-005-index-cache.md), and grow the 
 It takes over the purpose for which number 006 was reserved (issue #69): loading only the index keys a query touches.
 Evidence, detailed tables, test plan and order of work are in [SPIKE-index-rows.md](SPIKE-index-rows.md).
 
-Marks: **[M]** measured on the final prototype, **[M-]** measured on an earlier form and not repeated, **[C]** calculated or read from the code.
+Marks: **[M]** measured on the final prototype, or on the form before it, which differs only in the keys of very large numbers, in two smaller kinds of key, and in how the cache counts memory; **[M-]** measured on an older form and not repeated; **[C]** calculated or read from the code.
 
 ## Decisions for the owner
 
 1. **Accept index rows inside the commit transaction?**
    Memory gets a limit; writes get slower, and more so with each indexed field.
-   A single insert takes about 1.4 to 2.4 times as long with 2 indexed fields and 2 to 6 times with 7.
+   With 7 indexed fields a typical insert takes about 3 times as long.
+   Many inserts in a row take about 4 times as long on average, because about every 66th waits 20 to 30 ms for a checkpoint; decision 7 brings that to about 3.
    Recommendation: yes, if bounded memory matters more than write speed.
 2. **A field becomes `Unique` while old records hold the same value twice.**
    Proposed: open as today, `get()` returns the same object as today, and one log event names the field and the number of duplicates.
@@ -20,11 +21,15 @@ Marks: **[M]** measured on the final prototype, **[M-]** measured on an earlier 
 3. **Should `Store.open` build missing rows and block meanwhile?**
    Recommendation: yes.
    It happens once after the upgrade and after a change of index markers.
-4. **A `Decimal` that no `float` equals, in a field not declared `Decimal`:** keep it under its own tag, or refuse it at the commit?
+4. **A `Decimal` that equals no `float` and no 64-bit integer, in a field not declared `Decimal`:** keep it under its own tag, or refuse it at the commit?
    Recommendation: keep it; refusing breaks code that works today.
 5. **Numbers and text in one `SortedIndex` field:** accept the commit and raise where an order is needed (proposed), or refuse the commit?
 6. **Fix the defects in today's engine first**, in their own PRs?
    Recommendation: yes.
+7. **Let the SQLite backend run a checkpoint every 4,000 WAL pages instead of 1,000?**
+   Recommendation: yes, together with the index rows.
+   Single inserts got 30 % faster on average on macOS and 12 % in a Linux container; reads and the next open did not change [M].
+   The price is a WAL file of 17 instead of 4 MB per open store, and with `durability="interval"` more commits that a power loss can take: about 260 inserts with 7 indexed fields, today about 315, but up to four times today's number for a class without indexes.
 
 ## Why
 
@@ -52,21 +57,21 @@ On SQLite, every index is stored in `data.sqlite` and written in the transaction
 
 ### 2. Keys
 
-One SQL value stands for all Python values that are equal, and SQL order is Python order within one kind of value.
+One SQL value stands for all Python values that are equal, whatever their type, and SQL order is Python order within one kind of value; only the tag for numbers without a `float` is compared in Python.
 
 | Python value | SQL value |
 |---|---|
-| `bool`, `int` up to 64 bits signed, `float` | number (SQLite compares integers and reals exactly) |
-| `int` and `float` from 2^63 up, infinity | tagged bytes after all other numbers |
+| a number that equals a signed 64-bit integer, or a `float` below 2^63 | number (SQLite compares integers and reals exactly) |
+| a number from 2^63 up that equals an unsigned 64-bit integer or a `float`, infinity | tagged bytes after all other numbers |
+| any other number: a `Decimal` such as 0.1, or a whole number such as 2^64 + 1 or -2^63 - 1 | a tag of its own, then sign, exponent, digits |
 | `str` | text (UTF-8 order is code point order) |
 | naive `datetime`, aware `datetime`, `date` | three tags, then microseconds or days |
-| every number in a `Decimal` field | tag, sign, exponent, digits; `1.5` and `1.50` are one key |
-| a `Decimal` that no `float` equals, in another field | a tag of its own, then the same bytes |
+| every number in a field declared `Decimal` | tag, sign, exponent, digits; `1.5` and `1.50` are one key |
 | NaN, `None` | two tags after everything else; NaN equals nothing |
 
 - A range reads only the interval of its own kind.
-- A literal without a key (an integer below -2^63, a `Decimal` between two floats) moves the bound to the next number that has one.
-- A range or an ordering on a field that holds a `Decimal` under its own tag compares in Python, with the literal and the operator as written: 197 instead of 30 ms for 100,000 keys [M].
+- A literal of the third row moves the bound of a range to the next number of the first two.
+- A range or an ordering on a field that holds such a number compares in Python, with the literal and the operator as written: 197 instead of 30 ms for 100,000 keys [M].
 
 ### 3. Changed classes
 
@@ -104,14 +109,18 @@ One SQL value stands for all Python values that are equal, and SQL order is Pyth
 - One cache for all stores and snapshots, least recently used out first.
   It holds bitmaps, up to 8 results of ranges and text searches per field, small key lists, and unique keys.
   A commit updates what it changes in there.
-- Each entry is charged an upper bound of its memory.
+- Each entry is charged an upper bound of the memory its bitmap needs: in 104 cases on macOS and Linux the need was at most 0.99 of the charge [M].
+  A bitmap merged from several rows is copied once, which removes the spare room; lists of OIDs that commits grow in place count twice.
+- What the charge cannot know is memory that the allocator keeps after entries were pushed out.
+  The fixed 60 MB below cover it.
 - The SQLite page cache is 256 KB per connection instead of 2 MB; the views a snapshot keeps count towards the limit; `query_iter()` reads until 1 MB of payload.
 
 ```text
-memory limit = base + cache + 1 MB x open stores + 0.5 MB x open snapshots + 20 MB + your own work
+memory limit = base + cache + 1 MB x open stores + 0.5 MB x open snapshots + 60 MB + your own work
 ```
 
 `base` is the process before a store is opened.
+With a cache full of dense bitmaps the process stayed 10 MB or more below this formula, and in a container whose limit was 10 MB tighter than the formula nothing was killed [M].
 Your own work is what no setting limits: entities you hold, results of `query()`, one large commit, `index_bitmaps()`, full-text search; the [spike](SPIKE-index-rows.md#memory) has the list.
 
 ### 7. Checking
@@ -122,33 +131,42 @@ Your own work is what no setting limits: entities you hold, results of `query()`
 
 ## The price
 
-Medians at 1,000,000 objects [M], unless marked.
+Medians at 1,000,000 objects [M], unless marked "mean".
 The machine was shared, so compare only inside a row; a range spans several interleaved runs.
 "7 fields" is a class with 7 indexed fields, "cabinet" one with 2.
+The file was in the operating system's cache.
 
 | Operation | Today | Index rows | Factor |
 |---|---|---|---|
 | insert, one per commit, cabinet | 279 to 509 µs | 677 to 688 µs | 1.4 to 2.4 |
-| **insert, one per commit, 7 fields** | 179 to 754 µs | 757 to 1,678 µs | **2.1 to 5.9**; CPU 3 |
-| import, 5,000 per commit, cabinet, with creating the objects | 13 to 26 µs per object | 22 to 33 µs | 1.3 to 1.6 |
-| **import, 5,000 per commit, 7 fields, the commit alone** | 23 to 34 µs per object | 79 to 125 µs | **3.4 to 4.6**; CPU 3.2 to 3.6 |
-| update of one indexed field, 7 fields | 109 to 620 µs | 215 to 805 µs | 1.2 to 2.6 |
-| update of a field without an index, 7 fields | 147 to 603 µs | 135 to 685 µs | 0.9 to 1.7 |
-| `get`, loading the entity | 16 µs | 21 µs | 1.3 |
+| **insert, one per commit, 7 fields** | 87 to 118 µs | 243 to 318 µs | **3.0** (2.1 to 3.7); CPU 3.5 |
+| **the same, mean with checkpoints** | 134 to 249 µs | 554 to 847 µs | **4.2** (2.3 to 6.1) |
+| the same, mean with decision 7 | 134 to 249 µs | 398 to 574 µs | 3.0 (2.3 to 3.5) |
+| the same, inserts per second, other runs | 3,500 to 6,900 | 810 to 1,570; 840 to 2,270 with decision 7 | |
+| the same, slowest 1 % start at | 0.3 to 2.2 ms | 18 to 27 ms; 1.2 to 5.4 ms with decision 7 | |
+| import, 5,000 per commit, cabinet, with creating the objects | 13 to 26 µs per object | 22 to 33 µs | 1.3 to 1.7 |
+| **import, 5,000 per commit, 7 fields, the commit alone** | 17 to 34 µs per object | 57 to 125 µs | **3.4 to 4.6**; CPU 2.8 to 3.6 |
+| update of one indexed field, 7 fields | 102 to 177 µs | 156 to 201 µs | 1.5 (0.9 to 1.9) |
+| update of a field without an index, 7 fields | 97 to 148 µs | 121 to 165 µs | 1.2 (0.8 to 1.7) |
+| `get`, loading the entity | 16 to 18 µs | 21 to 22 µs | 1.3 |
 | **`get` of an entity in memory, first time** | 1.1 µs | 6.5 µs | **6** |
 | the same, from the second time on | 1.0 µs | 1.8 µs | 1.8 |
 | `get` of a missing key | 0.7 to 2.0 µs | 3.4 to 4.1 µs | 2 to 5 |
 | new range over half of a field with 45,000 keys, 7 fields | 95 ms | 307 ms | 2.6 [M-] to 3.2 |
 | new 1 % range of a field with only distinct values, 7 fields | 389 ms | 4 ms | 0.01 |
-| commit, new snapshot, one count | 1.4 to 2.3 s | 2 ms | 0.001 |
-| first use, or build after the upgrade, 7 fields | 9 to 17 s, 1.5 GB | 24 to 49 s, 14 MB | about 3 |
+| commit, new snapshot, one count, 7 fields | 9.1 to 10.7 s | 2.0 to 2.3 ms | 0.0002 |
+| first use, or build after the upgrade, 7 fields | 8 to 17 s, 1.3 to 1.5 GB | 14 to 49 s, 14 to 18 MB; once 88 s on a busy disk | 1.5 to 3 |
 | file size | | | 1.3 cabinet [M-], 1.6 with 7 fields |
 
 - **Why inserts cost this much:** a commit writes whole 4 KB pages, and each indexed value lies in another one.
   An insert with 7 indexed fields writes 15.7 pages, today 3.1 [M].
   The price therefore grows with the number of indexed fields.
+- **Why some inserts take 20 to 30 ms:** SQLite copies the WAL into the file after 1,000 pages, which is every 66th insert instead of every 316th [M].
+- **On a busy machine** (load 11 to 25) the median insert took 2.1 to 5.9 times as long as today [M].
+- **A file that the operating system has not cached:** a `get` then takes about 250 instead of 22 µs [M], and single writes slow down more than today's.
+  Today the first use reads the whole file, which hides this.
 - **What made it cheaper:** key order and one statement cut the CPU time of an import by about a quarter to a third.
-  A single insert did not get clearly faster; a larger page cache, a later checkpoint and smaller OID blocks did not help enough to keep.
+  A single insert did not get clearly faster; a larger page cache and smaller OID blocks did not help enough to keep.
 - **What could halve the price of single inserts:** a log of recent changes in the store file, merged into the rows every few hundred commits.
   In plain SQL that took 260 to 440 instead of 680 to 1,070 µs per insert on average, with pauses of 0.2 to 0.4 s for each merge [M].
   It is not part of this ADR, because every read would have to combine log and rows.
@@ -159,7 +177,7 @@ New API, so the freeze holds: `Store.open(cache=...)` and `aopen(cache=...)` wit
 
 Changed without a new name, for the changelog:
 
-- **Speed and size** as above.
+- **Speed, size and the checkpoint** as above.
   `cache_index` has no effect on SQLite any more, except that `index.cache` is deleted.
 - **A late import blocks once.**
   If the rows of a class imported after the open are missing, the owner's next `snapshot()` or commit blocks until they are built: 36 to 49 s for 1,000,000 objects with 7 indexed fields.
@@ -173,6 +191,7 @@ Changed without a new name, for the changelog:
 - **`query_iter()` while the loop deletes.**
   Today objects deleted before their step are still yielded up to 8,192 objects, and beyond that the loop raises `DanglingRefError`.
   New: they are skipped, unless their step of 1 MB is loaded already.
+- **A default that no index key can hold**, such as a tuple, raises `TypeError` at the first use of the class, if old records need it.
 - **Duplicates under a new `Unique`.**
   Today the key finds nothing after its holder left, until the store is opened again, and a further duplicate can be stored meanwhile.
   New: the next holder is found at once, as on today's snapshots, and the further duplicate raises `UniqueViolationError`.
