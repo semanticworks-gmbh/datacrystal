@@ -215,11 +215,13 @@ class _BlobSwap(NamedTuple):
     def is_outdated(self) -> bool:
         """Report whether a task has assigned the field again since P1, for the next commit.
 
-        A ``bytearray`` can be changed in place and assigned again, so on a dirty object it counts
-        as new.
+        A ``bytearray`` can be changed in place and assigned again, so on a dirty object its bytes
+        are compared with those the commit wrote.
         """
         return getattr(self.obj, self.field) is not self.written or (
-            isinstance(self.written, bytearray) and state_of(self.obj) == STATE_DIRTY
+            isinstance(self.written, bytearray)
+            and state_of(self.obj) == STATE_DIRTY
+            and hashlib.sha256(self.written).digest() != self.digest
         )
 
 

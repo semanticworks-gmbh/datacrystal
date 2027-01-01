@@ -531,7 +531,7 @@ store.close()
   Concurrent `commit()` calls serialize on an internal lock.
 - A read while a commit is in flight answers from the last finished commit, never from rows still being written; once the write is durable, the next read finishes the commit first.
   Live instances show their buffered edits as always.
-  A delete that is being written counts like a buffered one: deleting again returns `False`, an edit of the object is dropped, and `upsert()` of its key inserts a new object.
+  A delete that is being written counts like a buffered one: deleting again returns `False`, an edit raises `DeletedEntityError`, or is dropped if the instance was loaded after the delete, and `upsert()` of its key inserts a new object.
   The first such read in a turn of the loop opens a storage view, about 0.1 ms on SQLite.
 - The asyncio doctrine, documented from day one (ADR-001): **a critical section is the code between awaits.**
   Mutate-and-commit with no `await` in between, or wrap the scope in `transaction()`.

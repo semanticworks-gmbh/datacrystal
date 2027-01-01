@@ -550,3 +550,17 @@ def test_bytearray_retouched_and_assigned_again_during_the_write_is_stored(
     cabinet.store.close()
 
     assert _stored_photo(store_factory) == b"azurite"
+
+
+def test_untouched_bytearray_becomes_a_handle_although_another_field_changes(
+    runner: asyncio.Runner, cabinet: _Cabinet
+) -> None:
+    """Given a picture whose photo, a bytearray, is being written
+    When a task sets only its year during the write
+    Then the photo is a handle that reads the written bytes
+    """
+    cabinet.store.root = Picture(cast("bytes", bytearray(b"topaz")))
+
+    runner.run(_while_writing(cabinet, _set_year))
+
+    assert cabinet.store.root.photo.bytes() == b"topaz"
